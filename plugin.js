@@ -2045,11 +2045,13 @@ function extractTagPlacement(raw) {
 }
 function resolveCuePlacement(rawText, styleInfo, eventMarginV, resX, resY) {
   const { an: tagAn, pos } = extractTagPlacement(rawText);
-  const an = tagAn !== null ? tagAn : styleInfo?.alignment ?? 2;
+  const an = tagAn !== null ? tagAn : null;
+  const styleAn = styleInfo?.alignment ?? 2;
   const marginV = Number.isFinite(eventMarginV) && eventMarginV > 0 ? eventMarginV : styleInfo?.marginV ?? 0;
-  const col = (an - 1) % 3 + 1;
-  let hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
-  let posPct = col === 1 ? 10 : col === 3 ? 90 : 50;
+  const styleName = String(styleInfo?.name || styleInfo?._name || "").toLowerCase();
+  const colFrom = (a) => (a - 1) % 3 + 1;
+  let hAlign = "center";
+  let posPct = 50;
   let band = "bottom";
   let linePct = null;
   let customPos = false;
@@ -2058,28 +2060,41 @@ function resolveCuePlacement(rawText, styleInfo, eventMarginV, resX, resY) {
     const effY = pos.y > resY ? pos.y > 720 ? 1080 : pos.y > 480 ? 720 : Math.ceil(pos.y) : resY;
     const xRatio = pos.x / Math.max(1, effX);
     const yRatio = pos.y / Math.max(1, effY);
-    posPct = clamp(Math.round(xRatio * 100), 8, 92);
+    posPct = clamp(Math.round(xRatio * 100), 5, 95);
     customPos = true;
-    if (yRatio <= 0.38) {
+    const col = posPct <= 33 ? 1 : posPct >= 67 ? 3 : 2;
+    hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
+    if (yRatio <= 0.36) {
       band = "top";
-      linePct = clamp(Math.round(yRatio * 100), 5, 35);
-    } else if (yRatio < 0.65) {
+      linePct = clamp(Math.round(yRatio * 100), 4, 32);
+    } else if (yRatio < 0.68) {
       band = "middle";
-      linePct = clamp(Math.round(yRatio * 100), 40, 62);
+      linePct = clamp(Math.round(yRatio * 100), 38, 65);
     } else {
       band = "bottom";
       linePct = null;
-      if (Math.abs(posPct - 50) <= 12 && hAlign === "center") {
-        customPos = false;
-      }
     }
-  } else if (an >= 7 && an <= 9) {
+  } else if (an !== null && an >= 7 && an <= 9) {
     band = "top";
-    linePct = 6;
-  } else if (an >= 4 && an <= 6) {
+    linePct = 8;
+    const col = colFrom(an);
+    hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
+    posPct = col === 1 ? 12 : col === 3 ? 88 : 50;
+  } else if (an !== null && an >= 4 && an <= 6) {
     band = "middle";
     linePct = 50;
-  } else if (resY > 0 && marginV >= resY * 0.55) {
+    const col = colFrom(an);
+    hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
+    posPct = col === 1 ? 12 : col === 3 ? 88 : 50;
+  } else if (an !== null && an >= 1 && an <= 3) {
+    band = "bottom";
+    const col = colFrom(an);
+    hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
+    posPct = col === 1 ? 12 : col === 3 ? 88 : 50;
+  } else if (/sign|caption|title|note|screen|overlap/i.test(styleName) && styleAn >= 7) {
+    band = "top";
+    linePct = 8;
+  } else if (resY > 0 && marginV >= resY * 0.55 && styleAn >= 7) {
     const yRatio = clamp(1 - marginV / resY, 0.05, 0.62);
     if (yRatio <= 0.38) {
       band = "top";
@@ -2148,19 +2163,15 @@ ${missing.join("\n")}`;
   const out = ["WEBVTT", ""];
   for (const c of grouped) {
     const settings = [];
-    if (c.band === "top" || c.band === "middle") {
-      if (c.linePct !== null && c.linePct !== void 0) {
-        settings.push(`line:${c.linePct}%`);
-      } else {
-        settings.push(c.band === "top" ? "line:8%" : "line:50%");
-      }
-      settings.push(`position:${c.posPct ?? 50}%`, `align:${c.hAlign || "center"}`);
+    if (c.band === "top") {
+      const lp = c.linePct != null ? c.linePct : 8;
+      settings.push(`line:${lp}%`, `position:${c.posPct ?? 50}%`, `align:${c.hAlign || "center"}`);
+    } else if (c.band === "middle") {
+      const lp = c.linePct != null ? c.linePct : 50;
+      settings.push(`line:${lp}%`, `position:${c.posPct ?? 50}%`, `align:${c.hAlign || "center"}`);
     } else {
-      settings.push("line:84%", "position:50%", "align:center");
-      if (c.customPos || c.hAlign && c.hAlign !== "center") {
-        settings[1] = `position:${c.posPct ?? 50}%`;
-        settings[2] = `align:${c.hAlign || "center"}`;
-      }
+      const multi = /\n/.test(c.text);
+      settings.push(multi ? "line:78%" : "line:90%", "position:50%", "align:center");
     }
     const timing = `${vttTime(c.start)} --> ${vttTime(c.end)} ${settings.join(" ")}`;
     out.push(timing, c.text, "");
@@ -2230,7 +2241,7 @@ function assToVtt(ass) {
         const rawAlign = Number(getS("alignment"));
         const alignment = section2 === "v4 styles" ? ssaToNumpadAlignment(rawAlign || 2) : rawAlign >= 1 && rawAlign <= 9 ? rawAlign : 2;
         const marginV = Number(getS("marginv")) || 0;
-        const info = { alignment, marginV };
+        const info = { alignment, marginV, name: rawName };
         styles.set(rawName, info);
         if (rawName.startsWith("*")) styles.set(rawName.slice(1), info);
       }
@@ -2348,22 +2359,56 @@ function plainSrtToRaisedVtt(srt) {
     const left = parseSide(a[0]);
     const right = parseSide(a[1]);
     if (!left || !right) continue;
-    const body = lines.slice(tIdx + 1).join("\n");
+    const bodyLines = lines.slice(tIdx + 1);
+    const body = bodyLines.join("\n");
     if (!body) continue;
-    out.push(`${left} --> ${right} line:84% position:50% align:center`, body, "");
+    const line = bodyLines.length >= 2 ? "78%" : "90%";
+    out.push(`${left} --> ${right} line:${line} position:50% align:center`, body, "");
   }
   return out.length > 2 ? out.join("\n") : "";
 }
 function raisePlainVtt(vtt) {
   const raw = String(vtt || "").replace(/^\uFEFF/, "");
   if (!/^\s*WEBVTT/i.test(raw)) return raw;
-  if (/\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}[^\n]*(line:|position:)/i.test(raw)) {
-    return raw;
+  const parts = raw.split(/\n\s*\n/);
+  const out = [];
+  for (const part of parts) {
+    if (/^\s*WEBVTT/i.test(part) || !part.trim()) {
+      out.push(part);
+      continue;
+    }
+    const lines = part.split("\n");
+    let timeIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/\d{1,2}:\d{2}:\d{2}\.\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}\.\d{1,3}/.test(lines[i])) {
+        timeIdx = i;
+        break;
+      }
+    }
+    if (timeIdx < 0) {
+      out.push(part);
+      continue;
+    }
+    const timeLine = lines[timeIdx];
+    const restSettings = timeLine.replace(/^.*-->\s*\S+/, "");
+    if (/line:\s*(?:[0-7]?\d)(?:\.\d+)?%/i.test(restSettings) && !/line:\s*(?:8\d|9\d|100)%/i.test(restSettings)) {
+      out.push(part);
+      continue;
+    }
+    if (/line:\s*[0-5]\b/i.test(restSettings)) {
+      out.push(part);
+      continue;
+    }
+    const bodyLines = lines.slice(timeIdx + 1).filter((l) => l.trim());
+    const multi = bodyLines.length >= 2;
+    const line = multi ? "78%" : "90%";
+    const timingCore = timeLine.replace(/\s+line:.*$/i, "").replace(/\s+position:.*$/i, "").replace(/\s+align:.*$/i, "").replace(/\s+line-align:.*$/i, "").trim();
+    const m = /^(\d{1,2}:\d{2}:\d{2}\.\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}\.\d{1,3})/.exec(timeLine);
+    const core = m ? m[1] : timingCore;
+    lines[timeIdx] = `${core} line:${line} position:50% align:center`;
+    out.push(lines.join("\n"));
   }
-  return raw.replace(
-    /(\d{1,2}:\d{2}:\d{2}\.\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}\.\d{1,3})(\s*)\n/g,
-    "$1 line:84% position:50% align:center\n"
-  );
+  return out.join("\n\n");
 }
 async function toInline(sub, headers, corrId) {
   const resp = await kino.fetch(sub.url, { method: "GET", headers, timeoutMs: FETCH_TIMEOUT_MS });
