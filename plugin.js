@@ -1950,12 +1950,6 @@ function assTime(t) {
   const frac = (m[4] || "0").padEnd(3, "0").slice(0, 3);
   return ((+m[1] * 60 + +m[2]) * 60 + +m[3]) * 1e3 + +frac;
 }
-function srtTime(t) {
-  const m = /^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*$/.exec(t);
-  if (!m) return null;
-  const frac = (m[4] || "0").padEnd(3, "0").slice(0, 3);
-  return ((+m[1] * 60 + +m[2]) * 60 + +m[3]) * 1e3 + +frac;
-}
 function vttTime(ms) {
   const h = Math.floor(ms / 36e5);
   const m = Math.floor(ms % 36e5 / 6e4);
@@ -2313,50 +2307,211 @@ function assToVtt(ass) {
   }
   return finalizeCuesToVtt(cues);
 }
-function convertTaggedSrtToVtt(srt) {
-  const blocks = String(srt || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split(/\n{2,}/);
-  const cues = [];
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    if (lines.length < 2) continue;
-    let tIdx = 0;
-    if (/^\s*\d+\s*$/.test(lines[0])) tIdx = 1;
-    const timeLine = lines[tIdx] || "";
-    const m = /^\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})/.exec(timeLine);
-    if (!m) continue;
-    const start = srtTime(m[1]);
-    const end = srtTime(m[2]);
-    if (start === null || end === null || end <= start) continue;
-    const rawText = lines.slice(tIdx + 1).join("\n");
-    const text = cleanAssText(rawText);
-    if (!text) continue;
-    const placement = resolveCuePlacement(rawText, null, 0, 1920, 1080);
-    cues.push({
-      start,
-      end,
-      text,
-      layer: 0,
-      n: cues.length,
-      ...placement
-    });
-  }
-  return finalizeCuesToVtt(cues);
-}
-function inlineSubtitlesSupported() {
-  try {
-    if (typeof kino === "undefined") return false;
-    if (typeof kino.pluginApiVersion === "number") return kino.pluginApiVersion >= 25;
-    return typeof kino.apiVersion === "number" && kino.apiVersion >= 25;
-  } catch {
-    return false;
-  }
-}
 function declaredFormat(sub) {
   const f = String(sub?.format || "").toLowerCase();
   const ext = String(sub?.url || "").split("?")[0].split("#")[0].toLowerCase();
-  if ((f === "vtt" || f === "") && ext.endsWith(".vtt")) return "vtt";
+  if (f === "ass" || f === "ssa" || ext.endsWith(".ass") || ext.endsWith(".ssa")) return "ass";
   if ((f === "srt" || f === "") && ext.endsWith(".srt")) return "srt";
+  if ((f === "vtt" || f === "") && ext.endsWith(".vtt")) return "vtt";
   return null;
+}
+function srtTimeFromMs(ms) {
+  const h = Math.floor(ms / 36e5);
+  const m = Math.floor(ms % 36e5 / 6e4);
+  const s = Math.floor(ms % 6e4 / 1e3);
+  const r = ms % 1e3;
+  const p = (n, w) => String(n).padStart(w, "0");
+  return `${p(h, 2)}:${p(m, 2)}:${p(s, 2)},${p(r, 3)}`;
+}
+function assToSrt(ass) {
+  const lines = String(ass || "").replace(/^\uFEFF/, "").split(/\r?\n/);
+  let section2 = "";
+  let eventFields = [];
+  let styleFields = [];
+  const styles = /* @__PURE__ */ new Map();
+  const cues = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) continue;
+    if (/^\[/.test(t)) {
+      section2 = t.replace(/[\[\]]/g, "").toLowerCase();
+      continue;
+    }
+    if (section2 === "v4+ styles" || section2 === "v4 styles") {
+      if (/^Format:/i.test(t)) {
+        styleFields = t.slice(t.indexOf(":") + 1).split(",").map((f) => f.trim().toLowerCase());
+        continue;
+      }
+      if (/^Style:/i.test(t)) {
+        const parts2 = t.slice(t.indexOf(":") + 1).split(",");
+        const getS = (name) => {
+          const idx = styleFields.indexOf(name);
+          return idx >= 0 ? (parts2[idx] || "").trim() : "";
+        };
+        const rawName = getS("name").toLowerCase();
+        if (!rawName) continue;
+        const rawAlign = Number(getS("alignment"));
+        const alignment = section2 === "v4 styles" ? ssaToNumpadAlignment(rawAlign || 2) : rawAlign >= 1 && rawAlign <= 9 ? rawAlign : 2;
+        const info = {
+          alignment,
+          marginV: Number(getS("marginv")) || 0,
+          font: getS("fontname") || "",
+          size: getS("fontsize") || "",
+          primary: getS("primarycolour") || "",
+          outline: getS("outlinecolour") || "",
+          bold: getS("bold") === "-1" || getS("bold") === "1",
+          italic: getS("italic") === "-1" || getS("italic") === "1"
+        };
+        styles.set(rawName, info);
+        if (rawName.startsWith("*")) styles.set(rawName.slice(1), info);
+      }
+      continue;
+    }
+    if (section2 !== "events") continue;
+    if (/^Format:/i.test(t)) {
+      eventFields = t.slice(t.indexOf(":") + 1).split(",").map((f) => f.trim().toLowerCase());
+      continue;
+    }
+    if (!/^Dialogue:/i.test(t)) continue;
+    const body = t.slice(t.indexOf(":") + 1);
+    const parts = [];
+    let rest = body;
+    for (let i = 0; i < eventFields.length - 1; i++) {
+      const c = rest.indexOf(",");
+      if (c === -1) break;
+      parts.push(rest.slice(0, c));
+      rest = rest.slice(c + 1);
+    }
+    parts.push(rest);
+    if (parts.length !== eventFields.length) continue;
+    const get = (name) => {
+      const idx = eventFields.indexOf(name);
+      return idx >= 0 ? parts[idx] : "";
+    };
+    const start = assTime(get("start") || "");
+    const end = assTime(get("end") || "");
+    if (start === null || end === null || end <= start) continue;
+    const rawText = get("text") || "";
+    const visible = cleanAssText(rawText);
+    if (!visible) continue;
+    const styleKey = (get("style") || "default").trim().toLowerCase();
+    const styleInfo = styles.get(styleKey) || styles.get(styleKey.replace(/^\*/, "")) || null;
+    let cueBody = rawText.replace(/\{[^}]*\\p[1-9][^}]*\}[\s\S]*?\{[^}]*\\p0[^}]*\}/gi, "").replace(/\\N/g, "\n").replace(/\\n/g, "\n").replace(/\\h/g, " ");
+    cueBody = cueBody.replace(/\{\}/g, "").trim();
+    const plainCheck = cueBody.replace(/\{[^}]*\}/g, "").trim();
+    if (!plainCheck) continue;
+    const hasAn = /\\an[1-9]/.test(cueBody) || /(?:^|[^a-zA-Z])\\a\d+/.test(cueBody);
+    const hasPos = /\\(?:pos|move)\s*\(/.test(cueBody);
+    if (!hasAn && !hasPos && styleInfo && styleInfo.alignment && styleInfo.alignment !== 2) {
+      cueBody = `{\\an${styleInfo.alignment}}${cueBody}`;
+    }
+    if (styleInfo && !/\\fs\d|\\fn|\\c&|\\1c&|\\b\d|\\i\d/.test(cueBody)) {
+      const pre = [];
+      if (styleInfo.bold) pre.push("\\b1");
+      if (styleInfo.italic) pre.push("\\i1");
+      if (styleInfo.size) pre.push(`\\fs${styleInfo.size}`);
+      if (pre.length) cueBody = `{${pre.join("")}}${cueBody}`;
+    }
+    cues.push({ start, end, text: cueBody });
+  }
+  const deduped = [];
+  for (const c of cues) {
+    let merged = false;
+    for (let i = deduped.length - 1; i >= 0; i--) {
+      const p = deduped[i];
+      if (p.end < c.start - 50) break;
+      if (p.text === c.text && Math.abs(p.start - c.start) <= 50) {
+        p.end = Math.max(p.end, c.end);
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) deduped.push({ ...c });
+  }
+  const out = [];
+  let n = 1;
+  for (const c of deduped) {
+    out.push(String(n++), `${srtTimeFromMs(c.start)} --> ${srtTimeFromMs(c.end)}`, c.text, "");
+  }
+  return out.length ? out.join("\n") : "";
+}
+function vttToSrt(vtt) {
+  const body = String(vtt || "").replace(/^\uFEFF/, "").replace(/^\s*WEBVTT[^\n]*\n?/i, "").trim();
+  const blocks = body.split(/\n\s*\n/);
+  const out = [];
+  let idx = 1;
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2) continue;
+    let timeLine = null;
+    let textStart = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (/\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}/.test(lines[i])) {
+        timeLine = lines[i];
+        textStart = i + 1;
+        break;
+      }
+    }
+    if (!timeLine || textStart >= lines.length) continue;
+    const timing = timeLine.replace(/\s+.*$/, "").replace(/\./g, ",");
+    let bodyText = lines.slice(textStart).join("\n").replace(/<\/?[^>]+>/g, "").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    if (!bodyText.trim()) continue;
+    const settings = timeLine.replace(/^.*?-->\s*\S+\s*/, "");
+    const tags = vttSettingsToAssTags(settings);
+    if (tags && !/\{\\an[1-9]|\{\\pos\(/.test(bodyText)) {
+      bodyText = `{${tags}}${bodyText}`;
+    }
+    out.push(String(idx++), timing, bodyText, "");
+  }
+  return out.join("\n").trim() + (out.length ? "\n" : "");
+}
+function vttSettingsToAssTags(settings) {
+  const s = String(settings || "");
+  if (!s.trim()) return "";
+  const lineM = /line:\s*([-\d.]+)%?/i.exec(s);
+  const posM = /position:\s*([-\d.]+)%?/i.exec(s);
+  const alignM = /align:\s*(start|left|center|middle|end|right)/i.exec(s);
+  const sizeM = /size:\s*([-\d.]+)%?/i.exec(s);
+  const align = alignM ? alignM[1].toLowerCase() : "center";
+  const col = align === "start" || align === "left" ? 1 : align === "end" || align === "right" ? 3 : 2;
+  let an = 2;
+  if (lineM) {
+    const raw = lineM[1];
+    const num = Number(raw);
+    const isPct = /line:\s*[-\d.]+%/i.test(s);
+    if (isPct) {
+      if (num <= 35) an = col === 1 ? 7 : col === 3 ? 9 : 8;
+      else if (num <= 65) an = col === 1 ? 4 : col === 3 ? 6 : 5;
+      else an = col === 1 ? 1 : col === 3 ? 3 : 2;
+    } else {
+      if (num >= 0 && num <= 3) an = col === 1 ? 7 : col === 3 ? 9 : 8;
+      else if (num >= 4 && num <= 10) an = col === 1 ? 4 : col === 3 ? 6 : 5;
+      else if (num < 0) an = col === 1 ? 1 : col === 3 ? 3 : 2;
+      else an = col === 1 ? 1 : col === 3 ? 3 : 2;
+    }
+  } else if (alignM) {
+    an = col === 1 ? 1 : col === 3 ? 3 : 2;
+  } else {
+    return "";
+  }
+  const parts = [`\\an${an}`];
+  if (posM && lineM) {
+    const x = Math.round(Number(posM[1]) / 100 * 1920);
+    let yPct = 90;
+    const lineRaw = Number(lineM[1]);
+    const isPct = /line:\s*[-\d.]+%/i.test(s);
+    if (isPct) yPct = lineRaw;
+    else if (lineRaw >= 0 && lineRaw <= 3) yPct = 8 + lineRaw * 6;
+    else if (lineRaw >= 4 && lineRaw <= 10) yPct = 45;
+    else yPct = 90;
+    const y = Math.round(yPct / 100 * 1080);
+    parts.push(`\\pos(${x},${y})`);
+  }
+  if (sizeM) {
+    const fs = Math.max(24, Math.round(Number(sizeM[1]) / 100 * 52));
+    parts.push(`\\fs${fs}`);
+  }
+  return parts.join("");
 }
 async function toInline(sub, headers, corrId) {
   const resp = await kino.fetch(sub.url, { method: "GET", headers, timeoutMs: FETCH_TIMEOUT_MS });
@@ -2364,20 +2519,23 @@ async function toInline(sub, headers, corrId) {
   const raw = typeof resp.text === "function" ? resp.text() : String(resp.text || "");
   const kind = sniffSubtitle(raw);
   let text = "";
-  let format = "vtt";
+  let format = "srt";
   if (kind === "ass") {
-    text = assToVtt(raw);
-  } else if (kind === "vtt") {
-    text = raw.replace(/^\uFEFF/, "");
-  } else if (kind === "srt") {
-    const clean = raw.replace(/^\uFEFF/, "");
-    if (/\{\\?(?:an[1-9]|a\d+|pos\(|move\()/i.test(clean)) {
-      text = convertTaggedSrtToVtt(clean);
+    text = assToSrt(raw);
+    format = "srt";
+    if (!text) {
+      text = assToVtt(raw);
       format = "vtt";
-    } else {
-      text = clean;
-      format = "srt";
     }
+  } else if (kind === "vtt") {
+    text = vttToSrt(raw);
+    format = "srt";
+  } else if (kind === "srt") {
+    text = raw.replace(/^\uFEFF/, "");
+    format = "srt";
+  } else {
+    text = raw.replace(/^\uFEFF/, "");
+    format = "srt";
   }
   if (!text || utf8Length(text) > MAX_TEXT_BYTES) throw new Error(`unusable ${kind || "unknown"}`);
   logger.info("resolve", corrId, "subtitle_inline", { lang: sub.lang, kind, format, bytes: text.length });
@@ -2385,18 +2543,22 @@ async function toInline(sub, headers, corrId) {
 }
 async function materializeSubtitles(subs, headers, corrId) {
   if (!Array.isArray(subs) || subs.length === 0) return [];
-  const inline = inlineSubtitlesSupported() && typeof kino !== "undefined" && typeof kino.fetch === "function";
+  const canFetch = typeof kino !== "undefined" && typeof kino.fetch === "function";
   const jobs = subs.map(async (s) => {
-    const known = declaredFormat(s);
-    if (known) return { lang: s.lang, url: s.url, format: known };
-    if (inline) {
+    if (canFetch) {
       try {
         return await toInline(s, headers, corrId);
       } catch (err) {
-        logger.warn("resolve", corrId, "subtitle_inline_failed", { lang: s.lang, code: String(err?.code || err?.message || "error").slice(0, 60) });
+        logger.warn("resolve", corrId, "subtitle_inline_failed", {
+          lang: s.lang,
+          code: String(err?.code || err?.message || "error").slice(0, 60)
+        });
       }
     }
-    return { lang: s.lang, url: s.url, format: "vtt" };
+    const known = declaredFormat(s);
+    if (known === "srt") return { lang: s.lang, url: s.url, format: "srt" };
+    if (known === "vtt") return { lang: s.lang, url: s.url, format: "vtt" };
+    return { lang: s.lang, url: s.url, format: "srt" };
   });
   return Promise.all(jobs);
 }
