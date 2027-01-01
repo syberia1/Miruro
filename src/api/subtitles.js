@@ -1,7 +1,8 @@
-// Side-subtitle helpers: Miruro's soft-sub providers ship ASS/SSA files (sometimes behind an
-// image-looking extension such as .jpeg). When an ASS/SSA file is detected we keep it as-is
-// (format "ass") so the player can use native ASS styling/positioning. Plain/normal subtitles
-// are delivered as SRT. From apiVersion 25 a stream's subtitle may also carry inline `text`.
+// Side-subtitle helpers for anime soft-subs.
+// - ASS/SSA is kept as format "ass" (native positioning for signs / top captions).
+// - Plain VTT is converted to SRT; positioned VTT is converted to ASS so placement is not lost.
+// - Plain SRT stays SRT; ASS-tagged SRT is promoted to ASS/VTT with placement.
+// Downloads use the stream headers so every language track is available.
 
 import { logger } from "../core/logger.js";
 
@@ -469,8 +470,14 @@ function declaredFormat(sub) {
   return null;
 }
 
+function vttHasPositioning(vtt) {
+  return /\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}[^\n]*(line:|position:|align:)/i.test(
+    String(vtt || "")
+  );
+}
+
 /**
- * Convert plain WebVTT to SRT (drops positioning settings; keeps cue text and timing).
+ * Convert plain WebVTT (no placement) to SRT.
  */
 function vttToSrt(vtt) {
   const body = String(vtt || "")
@@ -506,6 +513,90 @@ function vttToSrt(vtt) {
   return out.join("\n").trim() + (out.length ? "\n" : "");
 }
 
+/**
+ * Convert WebVTT (optionally with line/position/align) to a minimal ASS so anime
+ * top/side captions keep their placement. SRT cannot express those positions.
+ */
+function vttToAss(vtt) {
+  const body = String(vtt || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/^\s*WEBVTT[^\n]*\n?/i, "")
+    .trim();
+  const blocks = body.split(/\n\s*\n/);
+  const dialogues = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) continue;
+    let timeLine = null;
+    let textStart = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (/\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}/.test(lines[i])) {
+        timeLine = lines[i];
+        textStart = i + 1;
+        break;
+      }
+    }
+    if (!timeLine || textStart >= lines.length) continue;
+
+    const m = /(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})/.exec(timeLine);
+    if (!m) continue;
+    const toAssTime = (h, mi, s, ms) => {
+      const cs = Math.round(Number(String(ms).padEnd(3, "0").slice(0, 3)) / 10);
+      return `${Number(h)}:${mi}:${s}.${String(cs).padStart(2, "0")}`;
+    };
+    const start = toAssTime(m[1], m[2], m[3], m[4]);
+    const end = toAssTime(m[5], m[6], m[7], m[8]);
+
+    // Map VTT placement → ASS \an alignment (numpad).
+    let an = 2; // bottom-center default
+    const settings = timeLine.replace(/^.*?-->\s*\S+\s*/, "");
+    const lineM = /line:\s*([-\d.]+)%?/i.exec(settings);
+    const alignM = /align:\s*(start|left|center|middle|end|right)/i.exec(settings);
+    const posM = /position:\s*([-\d.]+)%?/i.exec(settings);
+    const linePct = lineM ? Number(lineM[1]) : null;
+    const align = alignM ? alignM[1].toLowerCase() : "center";
+    const isTop = linePct !== null && linePct < 40;
+    const isMiddle = linePct !== null && linePct >= 40 && linePct <= 60;
+    const col = align === "start" || align === "left" ? 1 : align === "end" || align === "right" ? 3 : 2;
+    if (isTop) an = col === 1 ? 7 : col === 3 ? 9 : 8;
+    else if (isMiddle) an = col === 1 ? 4 : col === 3 ? 6 : 5;
+    else an = col === 1 ? 1 : col === 3 ? 3 : 2;
+
+    let bodyText = lines
+      .slice(textStart)
+      .join("\\N")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">");
+    // Strip residual VTT tags
+    bodyText = bodyText.replace(/<\/?[^>]+>/g, "");
+    if (!bodyText) continue;
+    dialogues.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an${an}}${bodyText}`);
+  }
+
+  if (!dialogues.length) return "";
+  return [
+    "[Script Info]",
+    "ScriptType: v4.00+",
+    "PlayResX: 1920",
+    "PlayResY: 1080",
+    "WrapStyle: 0",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ...dialogues,
+    "",
+  ].join("\n");
+}
+
 async function toInline(sub, headers, corrId) {
   const resp = await kino.fetch(sub.url, { method: "GET", headers, timeoutMs: FETCH_TIMEOUT_MS });
   if (!resp || !resp.ok) throw new Error(`status ${resp ? resp.status : "?"}`);
@@ -515,15 +606,35 @@ async function toInline(sub, headers, corrId) {
   let format = "srt";
 
   if (kind === "ass") {
-    // Keep original ASS text so the player can use native styling / positioning.
+    // Native ASS — best placement for anime (signs, top captions, karaoke).
     text = raw.replace(/^\uFEFF/, "");
     format = "ass";
   } else if (kind === "vtt") {
-    text = vttToSrt(raw);
-    format = "srt";
+    const clean = raw.replace(/^\uFEFF/, "");
+    if (vttHasPositioning(clean)) {
+      // Keep placement: SRT cannot; convert positioned VTT → ASS.
+      text = vttToAss(clean);
+      format = "ass";
+      if (!text) {
+        text = clean;
+        format = "vtt";
+      }
+    } else {
+      // Plain VTT → SRT as requested.
+      text = vttToSrt(clean);
+      format = "srt";
+    }
   } else if (kind === "srt") {
-    text = raw.replace(/^\uFEFF/, "");
-    format = "srt";
+    const clean = raw.replace(/^\uFEFF/, "");
+    if (/\{\\?(?:an[1-9]|a\d+|pos\(|move\()/i.test(clean)) {
+      // ASS tags inside SRT: promote to positioned VTT then ASS.
+      const asVtt = convertTaggedSrtToVtt(clean);
+      text = vttToAss(asVtt) || asVtt;
+      format = text.startsWith("[Script Info]") ? "ass" : "vtt";
+    } else {
+      text = clean;
+      format = "srt";
+    }
   } else {
     text = raw.replace(/^\uFEFF/, "");
     format = "srt";
@@ -535,18 +646,17 @@ async function toInline(sub, headers, corrId) {
 }
 
 /**
- * Turns picked subtitles ({lang, url, format?}) into Kino entries.
- * Always tries to download with the stream headers and embed the text so every language
- * is available (Miruro subtitle CDNs often require Referer/Origin).
- * - ASS content → format "ass" + text
- * - Everything else → format "srt" + text
- * URL is only used as a last-resort fallback.
+ * Materialize subtitle tracks for Kino:
+ * - ASS/SSA → format "ass" (keeps anime positioning)
+ * - Plain VTT → SRT
+ * - Positioned VTT / ASS-tagged SRT → ASS (positions preserved)
+ * - Plain SRT → SRT
+ * Always downloads with stream headers so every language is available.
  */
 export async function materializeSubtitles(subs, headers, corrId) {
   if (!Array.isArray(subs) || subs.length === 0) return [];
   const inline = inlineSubtitlesSupported() && typeof kino !== "undefined" && typeof kino.fetch === "function";
   const jobs = subs.map(async (s) => {
-    // Prefer inline download with correct headers for every track (all languages).
     if (inline) {
       try {
         return await toInline(s, headers, corrId);
@@ -558,12 +668,12 @@ export async function materializeSubtitles(subs, headers, corrId) {
       }
     }
 
-    // Fallback: pass URL. Prefer declared ASS format when the extension says so.
+    // URL fallback
     const known = declaredFormat(s);
-    if (known === "ass") {
-      return { lang: s.lang, url: s.url, format: "ass" };
-    }
-    return { lang: s.lang, url: s.url, format: known === "srt" ? "srt" : "srt" };
+    if (known === "ass") return { lang: s.lang, url: s.url, format: "ass" };
+    if (known === "srt") return { lang: s.lang, url: s.url, format: "srt" };
+    if (known === "vtt") return { lang: s.lang, url: s.url, format: "vtt" };
+    return { lang: s.lang, url: s.url, format: "srt" };
   });
   return Promise.all(jobs);
 }

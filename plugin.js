@@ -1920,6 +1920,8 @@ var categories = withExportMiddleware("categories", async () => {
 // src/api/subtitles.js
 var MAX_TEXT_BYTES = 2e6;
 var FETCH_TIMEOUT_MS = 6e3;
+var BAND_RANK = { top: 0, middle: 1, bottom: 2 };
+var TOP_ROW_SLOTS = [6, 14, 22, 30];
 function utf8Length(s) {
   let n = 0;
   for (let i = 0; i < s.length; i++) {
@@ -1933,12 +1935,252 @@ function utf8Length(s) {
   }
   return n;
 }
+function clamp(n, min, max) {
+  return Math.max(min, Math.min(max, n));
+}
 function sniffSubtitle(text) {
   const head = String(text || "").replace(/^\uFEFF/, "").slice(0, 4096);
   if (/^\s*WEBVTT/.test(head)) return "vtt";
   if (/\[Script Info\]/i.test(head) || /\[Events\]/i.test(text) || /^Dialogue:/m.test(head)) return "ass";
   if (/^\s*\d+\s*\r?\n\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->/m.test(head)) return "srt";
   return null;
+}
+function srtTime(t) {
+  const m = /^\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*$/.exec(t);
+  if (!m) return null;
+  const frac = (m[4] || "0").padEnd(3, "0").slice(0, 3);
+  return ((+m[1] * 60 + +m[2]) * 60 + +m[3]) * 1e3 + +frac;
+}
+function vttTime(ms) {
+  const h = Math.floor(ms / 36e5);
+  const m = Math.floor(ms % 36e5 / 6e4);
+  const s = Math.floor(ms % 6e4 / 1e3);
+  const r = ms % 1e3;
+  const p = (n, w) => String(n).padStart(w, "0");
+  return `${p(h, 2)}:${p(m, 2)}:${p(s, 2)}.${p(r, 3)}`;
+}
+function ssaToNumpadAlignment(a) {
+  switch (a) {
+    case 1:
+    case 2:
+    case 3:
+      return a;
+    case 5:
+    case 6:
+    case 7:
+      return a + 2;
+    // 5->7, 6->8, 7->9 (top)
+    case 9:
+    case 10:
+    case 11:
+      return a - 5;
+    // 9->4, 10->5, 11->6 (middle)
+    default:
+      return 2;
+  }
+}
+function cleanAssText(raw) {
+  const src = String(raw || "");
+  let out = "";
+  let pos = 0;
+  let drawing = false;
+  while (pos < src.length) {
+    const open = src.indexOf("{", pos);
+    if (open === -1) {
+      if (!drawing) out += src.slice(pos);
+      break;
+    }
+    if (!drawing && open > pos) {
+      out += src.slice(pos, open);
+    }
+    const close = src.indexOf("}", open + 1);
+    if (close === -1) {
+      if (!drawing) out += src.slice(open);
+      break;
+    }
+    const tagBlock = src.slice(open + 1, close);
+    const pMatch = /\\p(\d+)/.exec(tagBlock);
+    if (pMatch) {
+      drawing = Number(pMatch[1]) > 0;
+    }
+    pos = close + 1;
+  }
+  let t = out.replace(/\\N/g, "\n").replace(/\\n/g, "\n").replace(/\\h/g, " ");
+  t = t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return t.split("\n").map((l) => l.trim()).filter((l) => l.length > 0).join("\n");
+}
+function extractTagPlacement(raw) {
+  const src = String(raw || "");
+  let an = null;
+  let pos = null;
+  const blockRe = /\{([^}]*)\}/g;
+  let m;
+  while ((m = blockRe.exec(src)) !== null) {
+    const block = m[1];
+    if (an === null) {
+      const anMatch = /\\an([1-9])/.exec(block);
+      if (anMatch) {
+        an = Number(anMatch[1]);
+      } else {
+        const aMatch = /(?:^|[^a-zA-Z])\\a(\d{1,2})(?!\d)/.exec(block);
+        if (aMatch) {
+          an = ssaToNumpadAlignment(Number(aMatch[1]));
+        }
+      }
+    }
+    if (pos === null) {
+      const posMatch = /\\(?:pos|move)\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)/.exec(block);
+      if (posMatch) {
+        pos = { x: Number(posMatch[1]), y: Number(posMatch[2]) };
+      }
+    }
+  }
+  return { an, pos };
+}
+function resolveCuePlacement(rawText, styleInfo, eventMarginV, resX, resY) {
+  const { an: tagAn, pos } = extractTagPlacement(rawText);
+  const an = tagAn !== null ? tagAn : styleInfo?.alignment ?? 2;
+  const marginV = Number.isFinite(eventMarginV) && eventMarginV > 0 ? eventMarginV : styleInfo?.marginV ?? 0;
+  const col = (an - 1) % 3 + 1;
+  let hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
+  let posPct = col === 1 ? 10 : col === 3 ? 90 : 50;
+  let band = "bottom";
+  let linePct = null;
+  let customPos = false;
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+    const effX = pos.x > resX ? pos.x > 1280 ? 1920 : pos.x > 640 ? 1280 : Math.ceil(pos.x) : resX;
+    const effY = pos.y > resY ? pos.y > 720 ? 1080 : pos.y > 480 ? 720 : Math.ceil(pos.y) : resY;
+    const xRatio = pos.x / Math.max(1, effX);
+    const yRatio = pos.y / Math.max(1, effY);
+    posPct = clamp(Math.round(xRatio * 100), 8, 92);
+    customPos = true;
+    if (yRatio <= 0.38) {
+      band = "top";
+      linePct = clamp(Math.round(yRatio * 100), 5, 35);
+    } else if (yRatio < 0.65) {
+      band = "middle";
+      linePct = clamp(Math.round(yRatio * 100), 40, 62);
+    } else {
+      band = "bottom";
+      linePct = null;
+      if (Math.abs(posPct - 50) <= 12 && hAlign === "center") {
+        customPos = false;
+      }
+    }
+  } else if (an >= 7 && an <= 9) {
+    band = "top";
+    linePct = 6;
+  } else if (an >= 4 && an <= 6) {
+    band = "middle";
+    linePct = 50;
+  } else if (resY > 0 && marginV >= resY * 0.55) {
+    const yRatio = clamp(1 - marginV / resY, 0.05, 0.62);
+    if (yRatio <= 0.38) {
+      band = "top";
+      linePct = clamp(Math.round(yRatio * 100), 5, 35);
+    } else {
+      band = "middle";
+      linePct = clamp(Math.round(yRatio * 100), 40, 62);
+    }
+  }
+  return { band, linePct, hAlign, posPct, customPos };
+}
+function finalizeCuesToVtt(rawCues) {
+  if (!rawCues.length) return "";
+  rawCues.sort(
+    (a, b) => a.start - b.start || BAND_RANK[a.band] - BAND_RANK[b.band] || (a.layer || 0) - (b.layer || 0) || a.end - b.end || a.n - b.n
+  );
+  const deduped = [];
+  for (const cue of rawCues) {
+    let merged = false;
+    for (let i = deduped.length - 1; i >= 0; i--) {
+      const prev = deduped[i];
+      if (prev.end < cue.start - 60) break;
+      if (prev.band === cue.band && prev.text === cue.text && prev.hAlign === cue.hAlign) {
+        prev.end = Math.max(prev.end, cue.end);
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) deduped.push({ ...cue });
+  }
+  const grouped = [];
+  for (const cue of deduped) {
+    let combined = false;
+    for (let i = grouped.length - 1; i >= 0; i--) {
+      const prev = grouped[i];
+      if (prev.start < cue.start - 40) break;
+      if (prev.band === cue.band && prev.hAlign === cue.hAlign && prev.linePct === cue.linePct && Math.abs(prev.start - cue.start) <= 40 && Math.abs(prev.end - cue.end) <= 40) {
+        const existingLines = prev.text.split("\n");
+        const incomingLines = cue.text.split("\n");
+        const missing = incomingLines.filter((line) => !existingLines.includes(line));
+        if (missing.length > 0) {
+          prev.text = `${prev.text}
+${missing.join("\n")}`;
+        }
+        prev.end = Math.max(prev.end, cue.end);
+        combined = true;
+        break;
+      }
+    }
+    if (!combined) grouped.push({ ...cue });
+  }
+  const activeTop = [];
+  for (const cue of grouped) {
+    if (cue.band !== "top") continue;
+    for (let i = activeTop.length - 1; i >= 0; i--) {
+      if (activeTop[i].end <= cue.start) activeTop.splice(i, 1);
+    }
+    const desired = cue.linePct ?? 6;
+    const taken = new Set(activeTop.map((t) => t.linePct));
+    if (taken.has(desired)) {
+      const freeSlot = TOP_ROW_SLOTS.find((slot) => !taken.has(slot));
+      if (freeSlot !== void 0) cue.linePct = freeSlot;
+    }
+    activeTop.push({ end: cue.end, linePct: cue.linePct ?? 6 });
+  }
+  const out = ["WEBVTT", ""];
+  for (const c of grouped) {
+    const settings = [];
+    if (c.linePct !== null && c.linePct !== void 0) {
+      settings.push(`line:${c.linePct}%`);
+    }
+    if (c.customPos || c.linePct !== null || c.hAlign !== "center") {
+      settings.push(`position:${c.posPct}%`, `align:${c.hAlign}`);
+    }
+    const timing = `${vttTime(c.start)} --> ${vttTime(c.end)}${settings.length ? ` ${settings.join(" ")}` : ""}`;
+    out.push(timing, c.text, "");
+  }
+  return grouped.length ? out.join("\n") : "";
+}
+function convertTaggedSrtToVtt(srt) {
+  const blocks = String(srt || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split(/\n{2,}/);
+  const cues = [];
+  for (const block of blocks) {
+    const lines = block.split("\n");
+    if (lines.length < 2) continue;
+    let tIdx = 0;
+    if (/^\s*\d+\s*$/.test(lines[0])) tIdx = 1;
+    const timeLine = lines[tIdx] || "";
+    const m = /^\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})/.exec(timeLine);
+    if (!m) continue;
+    const start = srtTime(m[1]);
+    const end = srtTime(m[2]);
+    if (start === null || end === null || end <= start) continue;
+    const rawText = lines.slice(tIdx + 1).join("\n");
+    const text = cleanAssText(rawText);
+    if (!text) continue;
+    const placement = resolveCuePlacement(rawText, null, 0, 1920, 1080);
+    cues.push({
+      start,
+      end,
+      text,
+      layer: 0,
+      n: cues.length,
+      ...placement
+    });
+  }
+  return finalizeCuesToVtt(cues);
 }
 function inlineSubtitlesSupported() {
   try {
@@ -1956,6 +2198,11 @@ function declaredFormat(sub) {
   if ((f === "srt" || f === "") && ext.endsWith(".srt")) return "srt";
   if ((f === "vtt" || f === "") && ext.endsWith(".vtt")) return "vtt";
   return null;
+}
+function vttHasPositioning(vtt) {
+  return /\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}[^\n]*(line:|position:|align:)/i.test(
+    String(vtt || "")
+  );
 }
 function vttToSrt(vtt) {
   const body = String(vtt || "").replace(/^\uFEFF/, "").replace(/^\s*WEBVTT[^\n]*\n?/i, "").trim();
@@ -1982,6 +2229,67 @@ function vttToSrt(vtt) {
   }
   return out.join("\n").trim() + (out.length ? "\n" : "");
 }
+function vttToAss(vtt) {
+  const body = String(vtt || "").replace(/^\uFEFF/, "").replace(/^\s*WEBVTT[^\n]*\n?/i, "").trim();
+  const blocks = body.split(/\n\s*\n/);
+  const dialogues = [];
+  for (const block of blocks) {
+    const lines = block.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2) continue;
+    let timeLine = null;
+    let textStart = 0;
+    for (let i = 0; i < lines.length; i++) {
+      if (/\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}/.test(lines[i])) {
+        timeLine = lines[i];
+        textStart = i + 1;
+        break;
+      }
+    }
+    if (!timeLine || textStart >= lines.length) continue;
+    const m = /(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})/.exec(timeLine);
+    if (!m) continue;
+    const toAssTime = (h, mi, s, ms) => {
+      const cs = Math.round(Number(String(ms).padEnd(3, "0").slice(0, 3)) / 10);
+      return `${Number(h)}:${mi}:${s}.${String(cs).padStart(2, "0")}`;
+    };
+    const start = toAssTime(m[1], m[2], m[3], m[4]);
+    const end = toAssTime(m[5], m[6], m[7], m[8]);
+    let an = 2;
+    const settings = timeLine.replace(/^.*?-->\s*\S+\s*/, "");
+    const lineM = /line:\s*([-\d.]+)%?/i.exec(settings);
+    const alignM = /align:\s*(start|left|center|middle|end|right)/i.exec(settings);
+    const posM = /position:\s*([-\d.]+)%?/i.exec(settings);
+    const linePct = lineM ? Number(lineM[1]) : null;
+    const align = alignM ? alignM[1].toLowerCase() : "center";
+    const isTop = linePct !== null && linePct < 40;
+    const isMiddle = linePct !== null && linePct >= 40 && linePct <= 60;
+    const col = align === "start" || align === "left" ? 1 : align === "end" || align === "right" ? 3 : 2;
+    if (isTop) an = col === 1 ? 7 : col === 3 ? 9 : 8;
+    else if (isMiddle) an = col === 1 ? 4 : col === 3 ? 6 : 5;
+    else an = col === 1 ? 1 : col === 3 ? 3 : 2;
+    let bodyText = lines.slice(textStart).join("\\N").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+    bodyText = bodyText.replace(/<\/?[^>]+>/g, "");
+    if (!bodyText) continue;
+    dialogues.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an${an}}${bodyText}`);
+  }
+  if (!dialogues.length) return "";
+  return [
+    "[Script Info]",
+    "ScriptType: v4.00+",
+    "PlayResX: 1920",
+    "PlayResY: 1080",
+    "WrapStyle: 0",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ...dialogues,
+    ""
+  ].join("\n");
+}
 async function toInline(sub, headers, corrId) {
   const resp = await kino.fetch(sub.url, { method: "GET", headers, timeoutMs: FETCH_TIMEOUT_MS });
   if (!resp || !resp.ok) throw new Error(`status ${resp ? resp.status : "?"}`);
@@ -1993,11 +2301,28 @@ async function toInline(sub, headers, corrId) {
     text = raw.replace(/^\uFEFF/, "");
     format = "ass";
   } else if (kind === "vtt") {
-    text = vttToSrt(raw);
-    format = "srt";
+    const clean = raw.replace(/^\uFEFF/, "");
+    if (vttHasPositioning(clean)) {
+      text = vttToAss(clean);
+      format = "ass";
+      if (!text) {
+        text = clean;
+        format = "vtt";
+      }
+    } else {
+      text = vttToSrt(clean);
+      format = "srt";
+    }
   } else if (kind === "srt") {
-    text = raw.replace(/^\uFEFF/, "");
-    format = "srt";
+    const clean = raw.replace(/^\uFEFF/, "");
+    if (/\{\\?(?:an[1-9]|a\d+|pos\(|move\()/i.test(clean)) {
+      const asVtt = convertTaggedSrtToVtt(clean);
+      text = vttToAss(asVtt) || asVtt;
+      format = text.startsWith("[Script Info]") ? "ass" : "vtt";
+    } else {
+      text = clean;
+      format = "srt";
+    }
   } else {
     text = raw.replace(/^\uFEFF/, "");
     format = "srt";
@@ -2021,10 +2346,10 @@ async function materializeSubtitles(subs, headers, corrId) {
       }
     }
     const known = declaredFormat(s);
-    if (known === "ass") {
-      return { lang: s.lang, url: s.url, format: "ass" };
-    }
-    return { lang: s.lang, url: s.url, format: known === "srt" ? "srt" : "srt" };
+    if (known === "ass") return { lang: s.lang, url: s.url, format: "ass" };
+    if (known === "srt") return { lang: s.lang, url: s.url, format: "srt" };
+    if (known === "vtt") return { lang: s.lang, url: s.url, format: "vtt" };
+    return { lang: s.lang, url: s.url, format: "srt" };
   });
   return Promise.all(jobs);
 }
