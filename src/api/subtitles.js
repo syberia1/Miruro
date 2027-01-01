@@ -1,7 +1,7 @@
 // Side-subtitle helpers for anime soft-subs (Miruro).
-// ASS/SSA → SRT with placement/style as in-cue tags ({\an}, {\pos}, {\fs}, …).
-// Positioned VTT → SRT with the same kind of tags mapped from line/position/align.
-// Plain VTT/SRT stay plain SRT. Fetched with stream headers for every language.
+// This player (Arkiv/Kino) only positions carteles correctly with native ASS.
+// Tagged SRT and VTT line/position settings are ignored → everything stacks in the center.
+// Policy: keep ASS as format "ass"; convert VTT/SRT into an ASS script so the same renderer is used.
 
 import { logger } from "../core/logger.js";
 
@@ -797,20 +797,23 @@ async function toInline(sub, headers, corrId) {
   let format = "srt";
 
   if (kind === "ass") {
-    // ASS → SRT with {\an}/{\pos}/style tags kept in the cue text.
-    text = assToSrt(raw);
-    format = "srt";
-    if (!text) {
-      // Fallback: positioned VTT if SRT conversion yielded nothing
-      text = assToVtt(raw);
-      format = "vtt";
-    }
-  } else if (kind === "vtt") {
-    text = vttToSrt(raw);
-    format = "srt";
-  } else if (kind === "srt") {
+    // Native ASS — only format that keeps carteles on-screen on this player.
     text = raw.replace(/^\uFEFF/, "");
-    format = "srt";
+    format = "ass";
+  } else if (kind === "vtt") {
+    // Positioned VTT → full ASS (not tagged SRT: this player ignores tags in SRT).
+    const asSrt = vttToSrt(raw);
+    text = srtPlainToAss(asSrt, raw);
+    format = "ass";
+  } else if (kind === "srt") {
+    const clean = raw.replace(/^\uFEFF/, "");
+    if (/\{\\?(?:an[1-9]|a\d+|pos\(|move\()/i.test(clean)) {
+      text = taggedSrtToAss(clean);
+      format = "ass";
+    } else {
+      text = srtPlainToAss(clean, null);
+      format = "ass";
+    }
   } else {
     text = raw.replace(/^\uFEFF/, "");
     format = "srt";
@@ -821,12 +824,65 @@ async function toInline(sub, headers, corrId) {
   return { lang: sub.lang, format, text };
 }
 
+function assShell(dialogues) {
+  return [
+    "[Script Info]",
+    "ScriptType: v4.00+",
+    "PlayResX: 1920",
+    "PlayResY: 1080",
+    "WrapStyle: 0",
+    "ScaledBorderAndShadow: yes",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    "Style: Default,Roboto Medium,52,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.6,1.2,2,60,60,48,1",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ...dialogues,
+    "",
+  ].join("\n");
+}
+
+/** Plain SRT → ASS dialogue (optional original VTT used only if we need settings later). */
+function srtPlainToAss(srt, _vttHint) {
+  const blocks = String(srt || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .split(/\n{2,}/);
+  const dialogues = [];
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2) continue;
+    let tIdx = 0;
+    if (/^\d+$/.test(lines[0])) tIdx = 1;
+    const timeLine = lines[tIdx] || "";
+    const m = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/.exec(timeLine);
+    if (!m) continue;
+    const toAss = (h, mi, s, ms) => {
+      const cs = Math.round(Number(String(ms).padEnd(3, "0").slice(0, 3)) / 10);
+      return `${Number(h)}:${mi}:${s}.${String(cs).padStart(2, "0")}`;
+    };
+    const start = toAss(m[1], m[2], m[3], m[4]);
+    const end = toAss(m[5], m[6], m[7], m[8]);
+    // Keep leading {\an}/{\pos} if vttToSrt already injected them
+    let body = lines.slice(tIdx + 1).join("\\N");
+    if (!body) continue;
+    dialogues.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,${body}`);
+  }
+  if (!dialogues.length) return "";
+  return assShell(dialogues);
+}
+
+function taggedSrtToAss(srt) {
+  return srtPlainToAss(srt, null);
+}
+
 /**
- * Materialize tracks:
- * - ASS → SRT (positions/styles as override tags inside lines)
- * - VTT → SRT
- * - SRT → SRT
- * Fetched with stream headers so every language works.
+ * Materialize tracks for this player:
+ * - ASS → format "ass" (native, correct carteles)
+ * - VTT/SRT → wrapped as ASS so the same renderer is used
+ * Always fetch with stream headers (all languages).
  */
 export async function materializeSubtitles(subs, headers, corrId) {
   if (!Array.isArray(subs) || subs.length === 0) return [];
@@ -843,10 +899,10 @@ export async function materializeSubtitles(subs, headers, corrId) {
       }
     }
     const known = declaredFormat(s);
+    if (known === "ass") return { lang: s.lang, url: s.url, format: "ass" };
     if (known === "srt") return { lang: s.lang, url: s.url, format: "srt" };
     if (known === "vtt") return { lang: s.lang, url: s.url, format: "vtt" };
-    // ASS URL: still hand the URL; conversion needs a body.
-    return { lang: s.lang, url: s.url, format: "srt" };
+    return { lang: s.lang, url: s.url, format: "ass" };
   });
   return Promise.all(jobs);
 }

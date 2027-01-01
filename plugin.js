@@ -1920,7 +1920,6 @@ var categories = withExportMiddleware("categories", async () => {
 // src/api/subtitles.js
 var MAX_TEXT_BYTES = 2e6;
 var FETCH_TIMEOUT_MS = 6e3;
-var BAND_RANK = { top: 0, middle: 1, bottom: 2 };
 function utf8Length(s) {
   let n = 0;
   for (let i = 0; i < s.length; i++) {
@@ -1934,378 +1933,12 @@ function utf8Length(s) {
   }
   return n;
 }
-function clamp(n, min, max) {
-  return Math.max(min, Math.min(max, n));
-}
 function sniffSubtitle(text) {
   const head = String(text || "").replace(/^\uFEFF/, "").slice(0, 4096);
   if (/^\s*WEBVTT/.test(head)) return "vtt";
   if (/\[Script Info\]/i.test(head) || /\[Events\]/i.test(text) || /^Dialogue:/m.test(head)) return "ass";
   if (/^\s*\d+\s*\r?\n\s*\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->/m.test(head)) return "srt";
   return null;
-}
-function assTime(t) {
-  const m = /^\s*(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?\s*$/.exec(t);
-  if (!m) return null;
-  const frac = (m[4] || "0").padEnd(3, "0").slice(0, 3);
-  return ((+m[1] * 60 + +m[2]) * 60 + +m[3]) * 1e3 + +frac;
-}
-function vttTime(ms) {
-  const h = Math.floor(ms / 36e5);
-  const m = Math.floor(ms % 36e5 / 6e4);
-  const s = Math.floor(ms % 6e4 / 1e3);
-  const r = ms % 1e3;
-  const p = (n, w) => String(n).padStart(w, "0");
-  return `${p(h, 2)}:${p(m, 2)}:${p(s, 2)}.${p(r, 3)}`;
-}
-function ssaToNumpadAlignment(a) {
-  switch (a) {
-    case 1:
-    case 2:
-    case 3:
-      return a;
-    case 5:
-    case 6:
-    case 7:
-      return a + 2;
-    // 5->7, 6->8, 7->9 (top)
-    case 9:
-    case 10:
-    case 11:
-      return a - 5;
-    // 9->4, 10->5, 11->6 (middle)
-    default:
-      return 2;
-  }
-}
-function cleanAssText(raw) {
-  const src = String(raw || "");
-  let out = "";
-  let pos = 0;
-  let drawing = false;
-  while (pos < src.length) {
-    const open = src.indexOf("{", pos);
-    if (open === -1) {
-      if (!drawing) out += src.slice(pos);
-      break;
-    }
-    if (!drawing && open > pos) {
-      out += src.slice(pos, open);
-    }
-    const close = src.indexOf("}", open + 1);
-    if (close === -1) {
-      if (!drawing) out += src.slice(open);
-      break;
-    }
-    const tagBlock = src.slice(open + 1, close);
-    const pMatch = /\\p(\d+)/.exec(tagBlock);
-    if (pMatch) {
-      drawing = Number(pMatch[1]) > 0;
-    }
-    pos = close + 1;
-  }
-  let t = out.replace(/\\N/g, "\n").replace(/\\n/g, "\n").replace(/\\h/g, " ");
-  t = t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return t.split("\n").map((l) => l.trim()).filter((l) => l.length > 0).join("\n");
-}
-function extractTagPlacement(raw) {
-  const src = String(raw || "");
-  let an = null;
-  let pos = null;
-  const blockRe = /\{([^}]*)\}/g;
-  let m;
-  while ((m = blockRe.exec(src)) !== null) {
-    const block = m[1];
-    if (an === null) {
-      const anMatch = /\\an([1-9])/.exec(block);
-      if (anMatch) {
-        an = Number(anMatch[1]);
-      } else {
-        const aMatch = /(?:^|[^a-zA-Z])\\a(\d{1,2})(?!\d)/.exec(block);
-        if (aMatch) {
-          an = ssaToNumpadAlignment(Number(aMatch[1]));
-        }
-      }
-    }
-    if (pos === null) {
-      const posMatch = /\\(?:pos|move)\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)/.exec(block);
-      if (posMatch) {
-        pos = { x: Number(posMatch[1]), y: Number(posMatch[2]) };
-      }
-    }
-  }
-  return { an, pos };
-}
-function resolveCuePlacement(rawText, styleInfo, eventMarginV, resX, resY, styleName) {
-  const { an: tagAn, pos } = extractTagPlacement(rawText);
-  let an = tagAn !== null ? tagAn : styleInfo?.alignment ?? 2;
-  const marginV = Number.isFinite(eventMarginV) && eventMarginV > 0 ? eventMarginV : styleInfo?.marginV ?? 0;
-  const sn = String(styleName || "").toLowerCase();
-  if (tagAn === null && !pos) {
-    if (/(^|[^a-z])(sign|signs|caption|captions|title|titles|top|nota|cartel|screen|op|ed|song|karaoke|credits?)([^a-z]|$)/i.test(sn)) {
-      an = 8;
-    } else if (/(^|[^a-z])(middle|centertext|note)([^a-z]|$)/i.test(sn)) {
-      an = 5;
-    }
-  }
-  const col = (an - 1) % 3 + 1;
-  let hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
-  let posPct = col === 1 ? 10 : col === 3 ? 90 : 50;
-  let band = "bottom";
-  let line = null;
-  let customPos = false;
-  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-    const effX = pos.x > resX ? pos.x > 1280 ? 1920 : pos.x > 640 ? 1280 : Math.ceil(pos.x) : Math.max(resX, 1);
-    const effY = pos.y > resY ? pos.y > 720 ? 1080 : pos.y > 480 ? 720 : Math.ceil(pos.y) : Math.max(resY, 1);
-    const xRatio = pos.x / effX;
-    const yRatio = pos.y / effY;
-    posPct = clamp(Math.round(xRatio * 100), 5, 95);
-    customPos = true;
-    if (yRatio <= 0.35) {
-      band = "top";
-      line = clamp(Math.round(yRatio * 10), 0, 3);
-    } else if (yRatio < 0.62) {
-      band = "middle";
-      line = clamp(Math.round(yRatio * 12), 4, 8);
-    } else {
-      band = "bottom";
-      line = null;
-      if (Math.abs(posPct - 50) <= 12 && hAlign === "center") {
-        customPos = false;
-      }
-    }
-  } else if (an >= 7 && an <= 9) {
-    band = "top";
-    line = 0;
-  } else if (an >= 4 && an <= 6) {
-    band = "middle";
-    line = 6;
-  } else if (resY > 0 && marginV >= resY * 0.5) {
-    const yRatio = clamp(1 - marginV / resY, 0.05, 0.62);
-    if (yRatio <= 0.38) {
-      band = "top";
-      line = clamp(Math.round(yRatio * 10), 0, 3);
-    } else {
-      band = "middle";
-      line = clamp(Math.round(yRatio * 12), 4, 8);
-    }
-  } else {
-    band = "bottom";
-    line = null;
-  }
-  if (an >= 7 && an <= 9) {
-    band = "top";
-    if (line === null) line = 0;
-  }
-  return { band, line, hAlign, posPct, customPos };
-}
-function finalizeCuesToVtt(rawCues) {
-  if (!rawCues.length) return "";
-  rawCues.sort(
-    (a, b) => a.start - b.start || BAND_RANK[a.band] - BAND_RANK[b.band] || (a.layer || 0) - (b.layer || 0) || a.end - b.end || a.n - b.n
-  );
-  const deduped = [];
-  for (const cue of rawCues) {
-    let merged = false;
-    for (let i = deduped.length - 1; i >= 0; i--) {
-      const prev = deduped[i];
-      if (prev.end < cue.start - 60) break;
-      if (prev.band === cue.band && prev.text === cue.text && prev.hAlign === cue.hAlign && prev.line === cue.line) {
-        prev.end = Math.max(prev.end, cue.end);
-        merged = true;
-        break;
-      }
-    }
-    if (!merged) deduped.push({ ...cue });
-  }
-  const grouped = [];
-  for (const cue of deduped) {
-    let combined = false;
-    for (let i = grouped.length - 1; i >= 0; i--) {
-      const prev = grouped[i];
-      if (prev.start < cue.start - 40) break;
-      if (prev.band === cue.band && prev.hAlign === cue.hAlign && prev.line === cue.line && Math.abs(prev.start - cue.start) <= 40 && Math.abs(prev.end - cue.end) <= 40) {
-        const existingLines = prev.text.split("\n");
-        const incomingLines = cue.text.split("\n");
-        const missing = incomingLines.filter((line) => !existingLines.includes(line));
-        if (missing.length > 0) {
-          prev.text = `${prev.text}
-${missing.join("\n")}`;
-        }
-        prev.end = Math.max(prev.end, cue.end);
-        combined = true;
-        break;
-      }
-    }
-    if (!combined) grouped.push({ ...cue });
-  }
-  const TOP_ROWS = [0, 1, 2, 3];
-  const activeTop = [];
-  for (const cue of grouped) {
-    if (cue.band !== "top") continue;
-    for (let i = activeTop.length - 1; i >= 0; i--) {
-      if (activeTop[i].end <= cue.start) activeTop.splice(i, 1);
-    }
-    const desired = cue.line ?? 0;
-    const taken = new Set(activeTop.map((t) => t.line));
-    if (taken.has(desired)) {
-      const free = TOP_ROWS.find((row) => !taken.has(row));
-      if (free !== void 0) cue.line = free;
-    } else {
-      cue.line = desired;
-    }
-    activeTop.push({ end: cue.end, line: cue.line ?? 0 });
-  }
-  const MID_ROWS = [5, 6, 7, 8];
-  const activeMid = [];
-  for (const cue of grouped) {
-    if (cue.band !== "middle") continue;
-    for (let i = activeMid.length - 1; i >= 0; i--) {
-      if (activeMid[i].end <= cue.start) activeMid.splice(i, 1);
-    }
-    const desired = cue.line ?? 6;
-    const taken = new Set(activeMid.map((t) => t.line));
-    if (taken.has(desired)) {
-      const free = MID_ROWS.find((row) => !taken.has(row));
-      if (free !== void 0) cue.line = free;
-    } else {
-      cue.line = desired;
-    }
-    activeMid.push({ end: cue.end, line: cue.line ?? 6 });
-  }
-  const out = ["WEBVTT", "Kind: captions", ""];
-  for (const c of grouped) {
-    const settings = [];
-    if (c.band === "top") {
-      settings.push(`line:${c.line ?? 0}`);
-      settings.push(`position:${c.posPct ?? 50}%`);
-      settings.push(`align:${c.hAlign || "center"}`);
-    } else if (c.band === "middle") {
-      settings.push(`line:${c.line ?? 6}`);
-      settings.push(`position:${c.posPct ?? 50}%`);
-      settings.push(`align:${c.hAlign || "center"}`);
-    } else {
-      if (c.customPos || c.hAlign && c.hAlign !== "center") {
-        settings.push(`position:${c.posPct ?? 50}%`);
-        settings.push(`align:${c.hAlign || "center"}`);
-      }
-    }
-    const timing = `${vttTime(c.start)} --> ${vttTime(c.end)}${settings.length ? ` ${settings.join(" ")}` : ""}`;
-    out.push(timing, c.text, "");
-  }
-  return grouped.length ? out.join("\n") : "";
-}
-function assToVtt(ass) {
-  const lines = String(ass || "").replace(/^\uFEFF/, "").split(/\r?\n/);
-  let section2 = "";
-  let playResX = 384;
-  let playResY = 288;
-  let styleFields = [
-    "name",
-    "fontname",
-    "fontsize",
-    "primarycolour",
-    "secondarycolour",
-    "outlinecolour",
-    "backcolour",
-    "bold",
-    "italic",
-    "underline",
-    "strikeout",
-    "scalex",
-    "scaley",
-    "spacing",
-    "angle",
-    "borderstyle",
-    "outline",
-    "shadow",
-    "alignment",
-    "marginl",
-    "marginr",
-    "marginv",
-    "encoding"
-  ];
-  let eventFields = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"];
-  const styles = /* @__PURE__ */ new Map();
-  const cues = [];
-  for (const line of lines) {
-    const sec = /^\s*\[(.+)\]\s*$/.exec(line);
-    if (sec) {
-      section2 = sec[1].trim().toLowerCase();
-      continue;
-    }
-    if (section2 === "script info") {
-      const mX = /^PlayResX\s*:\s*(\d+(?:\.\d+)?)/i.exec(line);
-      if (mX && Number(mX[1]) > 0) playResX = Number(mX[1]);
-      const mY = /^PlayResY\s*:\s*(\d+(?:\.\d+)?)/i.exec(line);
-      if (mY && Number(mY[1]) > 0) playResY = Number(mY[1]);
-      continue;
-    }
-    if (section2 === "v4+ styles" || section2 === "v4 styles") {
-      if (/^Format:/i.test(line)) {
-        styleFields = line.slice(line.indexOf(":") + 1).split(",").map((f) => f.trim().toLowerCase());
-        continue;
-      }
-      if (/^Style:/i.test(line)) {
-        const parts2 = line.slice(line.indexOf(":") + 1).split(",");
-        if (parts2.length < styleFields.length) continue;
-        const getS = (name) => {
-          const idx = styleFields.indexOf(name);
-          return idx >= 0 ? (parts2[idx] || "").trim() : "";
-        };
-        const rawName = getS("name").toLowerCase();
-        if (!rawName) continue;
-        const rawAlign = Number(getS("alignment"));
-        const alignment = section2 === "v4 styles" ? ssaToNumpadAlignment(rawAlign || 2) : rawAlign >= 1 && rawAlign <= 9 ? rawAlign : 2;
-        const marginV = Number(getS("marginv")) || 0;
-        const info = { alignment, marginV };
-        styles.set(rawName, info);
-        if (rawName.startsWith("*")) styles.set(rawName.slice(1), info);
-      }
-      continue;
-    }
-    if (section2 !== "events") continue;
-    if (/^Format:/i.test(line)) {
-      eventFields = line.slice(line.indexOf(":") + 1).split(",").map((f) => f.trim().toLowerCase());
-      continue;
-    }
-    if (!/^Dialogue:/i.test(line)) continue;
-    const body = line.slice(line.indexOf(":") + 1);
-    const parts = [];
-    let rest = body;
-    for (let i = 0; i < eventFields.length - 1; i++) {
-      const c = rest.indexOf(",");
-      if (c === -1) break;
-      parts.push(rest.slice(0, c));
-      rest = rest.slice(c + 1);
-    }
-    parts.push(rest);
-    if (parts.length !== eventFields.length) continue;
-    const get = (name) => {
-      const idx = eventFields.indexOf(name);
-      return idx >= 0 ? parts[idx] : "";
-    };
-    const start = assTime(get("start") || "");
-    const end = assTime(get("end") || "");
-    if (start === null || end === null || end <= start) continue;
-    const rawText = get("text") || "";
-    const text = cleanAssText(rawText);
-    if (!text) continue;
-    const styleKey = (get("style") || "default").trim().toLowerCase();
-    const styleInfo = styles.get(styleKey) || styles.get(styleKey.replace(/^\*/, "")) || null;
-    const eventMarginV = Number(get("marginv")) || 0;
-    const layer = Number(get("layer")) || 0;
-    const placement = resolveCuePlacement(rawText, styleInfo, eventMarginV, playResX, playResY, styleKey);
-    cues.push({
-      start,
-      end,
-      text,
-      layer,
-      n: cues.length,
-      ...placement
-    });
-  }
-  return finalizeCuesToVtt(cues);
 }
 function declaredFormat(sub) {
   const f = String(sub?.format || "").toLowerCase();
@@ -2314,126 +1947,6 @@ function declaredFormat(sub) {
   if ((f === "srt" || f === "") && ext.endsWith(".srt")) return "srt";
   if ((f === "vtt" || f === "") && ext.endsWith(".vtt")) return "vtt";
   return null;
-}
-function srtTimeFromMs(ms) {
-  const h = Math.floor(ms / 36e5);
-  const m = Math.floor(ms % 36e5 / 6e4);
-  const s = Math.floor(ms % 6e4 / 1e3);
-  const r = ms % 1e3;
-  const p = (n, w) => String(n).padStart(w, "0");
-  return `${p(h, 2)}:${p(m, 2)}:${p(s, 2)},${p(r, 3)}`;
-}
-function assToSrt(ass) {
-  const lines = String(ass || "").replace(/^\uFEFF/, "").split(/\r?\n/);
-  let section2 = "";
-  let eventFields = [];
-  let styleFields = [];
-  const styles = /* @__PURE__ */ new Map();
-  const cues = [];
-  for (const line of lines) {
-    const t = line.trim();
-    if (!t) continue;
-    if (/^\[/.test(t)) {
-      section2 = t.replace(/[\[\]]/g, "").toLowerCase();
-      continue;
-    }
-    if (section2 === "v4+ styles" || section2 === "v4 styles") {
-      if (/^Format:/i.test(t)) {
-        styleFields = t.slice(t.indexOf(":") + 1).split(",").map((f) => f.trim().toLowerCase());
-        continue;
-      }
-      if (/^Style:/i.test(t)) {
-        const parts2 = t.slice(t.indexOf(":") + 1).split(",");
-        const getS = (name) => {
-          const idx = styleFields.indexOf(name);
-          return idx >= 0 ? (parts2[idx] || "").trim() : "";
-        };
-        const rawName = getS("name").toLowerCase();
-        if (!rawName) continue;
-        const rawAlign = Number(getS("alignment"));
-        const alignment = section2 === "v4 styles" ? ssaToNumpadAlignment(rawAlign || 2) : rawAlign >= 1 && rawAlign <= 9 ? rawAlign : 2;
-        const info = {
-          alignment,
-          marginV: Number(getS("marginv")) || 0,
-          font: getS("fontname") || "",
-          size: getS("fontsize") || "",
-          primary: getS("primarycolour") || "",
-          outline: getS("outlinecolour") || "",
-          bold: getS("bold") === "-1" || getS("bold") === "1",
-          italic: getS("italic") === "-1" || getS("italic") === "1"
-        };
-        styles.set(rawName, info);
-        if (rawName.startsWith("*")) styles.set(rawName.slice(1), info);
-      }
-      continue;
-    }
-    if (section2 !== "events") continue;
-    if (/^Format:/i.test(t)) {
-      eventFields = t.slice(t.indexOf(":") + 1).split(",").map((f) => f.trim().toLowerCase());
-      continue;
-    }
-    if (!/^Dialogue:/i.test(t)) continue;
-    const body = t.slice(t.indexOf(":") + 1);
-    const parts = [];
-    let rest = body;
-    for (let i = 0; i < eventFields.length - 1; i++) {
-      const c = rest.indexOf(",");
-      if (c === -1) break;
-      parts.push(rest.slice(0, c));
-      rest = rest.slice(c + 1);
-    }
-    parts.push(rest);
-    if (parts.length !== eventFields.length) continue;
-    const get = (name) => {
-      const idx = eventFields.indexOf(name);
-      return idx >= 0 ? parts[idx] : "";
-    };
-    const start = assTime(get("start") || "");
-    const end = assTime(get("end") || "");
-    if (start === null || end === null || end <= start) continue;
-    const rawText = get("text") || "";
-    const visible = cleanAssText(rawText);
-    if (!visible) continue;
-    const styleKey = (get("style") || "default").trim().toLowerCase();
-    const styleInfo = styles.get(styleKey) || styles.get(styleKey.replace(/^\*/, "")) || null;
-    let cueBody = rawText.replace(/\{[^}]*\\p[1-9][^}]*\}[\s\S]*?\{[^}]*\\p0[^}]*\}/gi, "").replace(/\\N/g, "\n").replace(/\\n/g, "\n").replace(/\\h/g, " ");
-    cueBody = cueBody.replace(/\{\}/g, "").trim();
-    const plainCheck = cueBody.replace(/\{[^}]*\}/g, "").trim();
-    if (!plainCheck) continue;
-    const hasAn = /\\an[1-9]/.test(cueBody) || /(?:^|[^a-zA-Z])\\a\d+/.test(cueBody);
-    const hasPos = /\\(?:pos|move)\s*\(/.test(cueBody);
-    if (!hasAn && !hasPos && styleInfo && styleInfo.alignment && styleInfo.alignment !== 2) {
-      cueBody = `{\\an${styleInfo.alignment}}${cueBody}`;
-    }
-    if (styleInfo && !/\\fs\d|\\fn|\\c&|\\1c&|\\b\d|\\i\d/.test(cueBody)) {
-      const pre = [];
-      if (styleInfo.bold) pre.push("\\b1");
-      if (styleInfo.italic) pre.push("\\i1");
-      if (styleInfo.size) pre.push(`\\fs${styleInfo.size}`);
-      if (pre.length) cueBody = `{${pre.join("")}}${cueBody}`;
-    }
-    cues.push({ start, end, text: cueBody });
-  }
-  const deduped = [];
-  for (const c of cues) {
-    let merged = false;
-    for (let i = deduped.length - 1; i >= 0; i--) {
-      const p = deduped[i];
-      if (p.end < c.start - 50) break;
-      if (p.text === c.text && Math.abs(p.start - c.start) <= 50) {
-        p.end = Math.max(p.end, c.end);
-        merged = true;
-        break;
-      }
-    }
-    if (!merged) deduped.push({ ...c });
-  }
-  const out = [];
-  let n = 1;
-  for (const c of deduped) {
-    out.push(String(n++), `${srtTimeFromMs(c.start)} --> ${srtTimeFromMs(c.end)}`, c.text, "");
-  }
-  return out.length ? out.join("\n") : "";
 }
 function vttToSrt(vtt) {
   const body = String(vtt || "").replace(/^\uFEFF/, "").replace(/^\s*WEBVTT[^\n]*\n?/i, "").trim();
@@ -2521,18 +2034,21 @@ async function toInline(sub, headers, corrId) {
   let text = "";
   let format = "srt";
   if (kind === "ass") {
-    text = assToSrt(raw);
-    format = "srt";
-    if (!text) {
-      text = assToVtt(raw);
-      format = "vtt";
-    }
-  } else if (kind === "vtt") {
-    text = vttToSrt(raw);
-    format = "srt";
-  } else if (kind === "srt") {
     text = raw.replace(/^\uFEFF/, "");
-    format = "srt";
+    format = "ass";
+  } else if (kind === "vtt") {
+    const asSrt = vttToSrt(raw);
+    text = srtPlainToAss(asSrt, raw);
+    format = "ass";
+  } else if (kind === "srt") {
+    const clean = raw.replace(/^\uFEFF/, "");
+    if (/\{\\?(?:an[1-9]|a\d+|pos\(|move\()/i.test(clean)) {
+      text = taggedSrtToAss(clean);
+      format = "ass";
+    } else {
+      text = srtPlainToAss(clean, null);
+      format = "ass";
+    }
   } else {
     text = raw.replace(/^\uFEFF/, "");
     format = "srt";
@@ -2540,6 +2056,52 @@ async function toInline(sub, headers, corrId) {
   if (!text || utf8Length(text) > MAX_TEXT_BYTES) throw new Error(`unusable ${kind || "unknown"}`);
   logger.info("resolve", corrId, "subtitle_inline", { lang: sub.lang, kind, format, bytes: text.length });
   return { lang: sub.lang, format, text };
+}
+function assShell(dialogues) {
+  return [
+    "[Script Info]",
+    "ScriptType: v4.00+",
+    "PlayResX: 1920",
+    "PlayResY: 1080",
+    "WrapStyle: 0",
+    "ScaledBorderAndShadow: yes",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    "Style: Default,Roboto Medium,52,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.6,1.2,2,60,60,48,1",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ...dialogues,
+    ""
+  ].join("\n");
+}
+function srtPlainToAss(srt, _vttHint) {
+  const blocks = String(srt || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split(/\n{2,}/);
+  const dialogues = [];
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2) continue;
+    let tIdx = 0;
+    if (/^\d+$/.test(lines[0])) tIdx = 1;
+    const timeLine = lines[tIdx] || "";
+    const m = /(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/.exec(timeLine);
+    if (!m) continue;
+    const toAss = (h, mi, s, ms) => {
+      const cs = Math.round(Number(String(ms).padEnd(3, "0").slice(0, 3)) / 10);
+      return `${Number(h)}:${mi}:${s}.${String(cs).padStart(2, "0")}`;
+    };
+    const start = toAss(m[1], m[2], m[3], m[4]);
+    const end = toAss(m[5], m[6], m[7], m[8]);
+    let body = lines.slice(tIdx + 1).join("\\N");
+    if (!body) continue;
+    dialogues.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,${body}`);
+  }
+  if (!dialogues.length) return "";
+  return assShell(dialogues);
+}
+function taggedSrtToAss(srt) {
+  return srtPlainToAss(srt, null);
 }
 async function materializeSubtitles(subs, headers, corrId) {
   if (!Array.isArray(subs) || subs.length === 0) return [];
@@ -2556,9 +2118,10 @@ async function materializeSubtitles(subs, headers, corrId) {
       }
     }
     const known = declaredFormat(s);
+    if (known === "ass") return { lang: s.lang, url: s.url, format: "ass" };
     if (known === "srt") return { lang: s.lang, url: s.url, format: "srt" };
     if (known === "vtt") return { lang: s.lang, url: s.url, format: "vtt" };
-    return { lang: s.lang, url: s.url, format: "srt" };
+    return { lang: s.lang, url: s.url, format: "ass" };
   });
   return Promise.all(jobs);
 }
