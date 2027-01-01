@@ -48,7 +48,7 @@ function headerValue(h, name) {
 }
 
 function subtitleLang(s) {
-  const lang = String(s?.language || s?.lang || "").toLowerCase();
+  const lang = String(s?.language || s?.lang || "").toLowerCase().trim();
   const label = String(s?.label || "").toLowerCase();
   if (
     lang === "es" ||
@@ -63,6 +63,18 @@ function subtitleLang(s) {
   }
   if (lang === "en" || lang === "eng" || lang.startsWith("en-") || label.includes("english")) return "en";
   if (lang === "pt" || lang === "por" || lang.startsWith("pt-") || label.includes("portug")) return "pt";
+  if (lang === "ja" || lang === "jpn" || lang.startsWith("ja-") || label.includes("japanese") || label.includes("japon")) return "ja";
+  if (lang === "zh" || lang === "chi" || lang === "zho" || lang.startsWith("zh-") || label.includes("chinese") || label.includes("chino")) return "zh";
+  if (lang === "ko" || lang === "kor" || lang.startsWith("ko-") || label.includes("korean") || label.includes("coreano")) return "ko";
+  if (lang === "fr" || lang === "fra" || lang === "fre" || lang.startsWith("fr-") || label.includes("french") || label.includes("franc")) return "fr";
+  if (lang === "de" || lang === "ger" || lang === "deu" || lang.startsWith("de-") || label.includes("german") || label.includes("alem")) return "de";
+  if (lang === "it" || lang === "ita" || lang.startsWith("it-") || label.includes("italian") || label.includes("italian")) return "it";
+  if (lang === "ar" || lang === "ara" || lang.startsWith("ar-") || label.includes("arabic") || label.includes("arabe")) return "ar";
+  if (lang === "ru" || lang === "rus" || lang.startsWith("ru-") || label.includes("russian") || label.includes("ruso")) return "ru";
+  // Keep a short normalized code when Miruro already sends one (e.g. "th", "id", "vi").
+  if (/^[a-z]{2,3}(-[a-z0-9]+)?$/i.test(lang) && lang !== "und" && lang !== "unknown") {
+    return lang.slice(0, 2);
+  }
   return "";
 }
 
@@ -70,18 +82,42 @@ function pickSubtitles(subs) {
   if (!Array.isArray(subs)) return [];
   const out = [];
   const seen = new Set();
-  const order = ["es", "en", "pt"];
-  for (let o = 0; o < order.length; o++) {
+  // Preferred order first, then any other detected language.
+  const preferred = ["es", "en", "pt", "ja", "zh", "ko", "fr", "de", "it", "ar", "ru"];
+  const usedLangs = new Set();
+
+  const pushSub = (s, lang) => {
+    const rawFile = typeof s?.file === "string" ? s.file : typeof s?.url === "string" ? s.url : "";
+    const file = rawFile.trim();
+    if (!file.startsWith("https://") || seen.has(file)) return false;
+    seen.add(file);
+    usedLangs.add(lang);
+    out.push({ lang, url: file, format: String(s?.format || "").toLowerCase() });
+    return true;
+  };
+
+  // 1) Preferred languages in order (one entry per language when possible).
+  for (const want of preferred) {
     for (let i = 0; i < subs.length; i++) {
-      const s = subs[i];
-      const rawFile = typeof s?.file === "string" ? s.file : typeof s?.url === "string" ? s.url : "";
-      const file = rawFile.trim();
-      if (!file.startsWith("https://") || seen.has(file) || subtitleLang(s) !== order[o]) continue;
-      seen.add(file);
-      out.push({ lang: order[o], url: file, format: String(s?.format || "").toLowerCase() });
-      if (out.length >= 6) return out;
+      if (subtitleLang(subs[i]) === want && pushSub(subs[i], want)) break;
     }
   }
+
+  // 2) Any remaining tracks with a recognized language not already added.
+  for (let i = 0; i < subs.length; i++) {
+    if (out.length >= 12) break;
+    const lang = subtitleLang(subs[i]);
+    if (!lang || usedLangs.has(lang)) continue;
+    pushSub(subs[i], lang);
+  }
+
+  // 3) Last resort: if still empty, take the first few HTTPS tracks as "und".
+  if (out.length === 0) {
+    for (let i = 0; i < subs.length && out.length < 4; i++) {
+      pushSub(subs[i], "und");
+    }
+  }
+
   return out;
 }
 

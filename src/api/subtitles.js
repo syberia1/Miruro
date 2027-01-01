@@ -463,7 +463,6 @@ export function inlineSubtitlesSupported() {
 function declaredFormat(sub) {
   const f = String(sub?.format || "").toLowerCase();
   const ext = String(sub?.url || "").split("?")[0].split("#")[0].toLowerCase();
-  // Prefer native ASS when the URL/extension clearly indicates it.
   if (f === "ass" || f === "ssa" || ext.endsWith(".ass") || ext.endsWith(".ssa")) return "ass";
   if ((f === "srt" || f === "") && ext.endsWith(".srt")) return "srt";
   if ((f === "vtt" || f === "") && ext.endsWith(".vtt")) return "vtt";
@@ -487,7 +486,6 @@ function vttToSrt(vtt) {
       .map((l) => l.trim())
       .filter(Boolean);
     if (lines.length < 2) continue;
-    // Find the timing line (may be preceded by an optional cue id)
     let timeLine = null;
     let textStart = 0;
     for (let i = 0; i < lines.length; i++) {
@@ -498,10 +496,9 @@ function vttToSrt(vtt) {
       }
     }
     if (!timeLine || textStart >= lines.length) continue;
-    // Strip VTT settings after the arrow and normalise separator to SRT style
     const timing = timeLine
-      .replace(/\s+.*$/, "") // drop position/align/line settings
-      .replace(/\./g, ","); // SRT uses comma for milliseconds
+      .replace(/\s+.*$/, "")
+      .replace(/\./g, ",");
     const text = lines.slice(textStart).join("\n");
     if (!text) continue;
     out.push(String(idx++), timing, text, "");
@@ -515,22 +512,19 @@ async function toInline(sub, headers, corrId) {
   const raw = typeof resp.text === "function" ? resp.text() : String(resp.text || "");
   const kind = sniffSubtitle(raw);
   let text = "";
-  let format = "srt"; // default for normal subtitles
+  let format = "srt";
 
   if (kind === "ass") {
-    // Keep original ASS so the player can use native styling / positioning.
+    // Keep original ASS text so the player can use native styling / positioning.
     text = raw.replace(/^\uFEFF/, "");
     format = "ass";
   } else if (kind === "vtt") {
     text = vttToSrt(raw);
     format = "srt";
   } else if (kind === "srt") {
-    const clean = raw.replace(/^\uFEFF/, "");
-    // Even if it has ASS-style tags, keep it as SRT (most players ignore unknown tags).
-    text = clean;
+    text = raw.replace(/^\uFEFF/, "");
     format = "srt";
   } else {
-    // Unknown – try to treat as SRT-ish text
     text = raw.replace(/^\uFEFF/, "");
     format = "srt";
   }
@@ -542,42 +536,17 @@ async function toInline(sub, headers, corrId) {
 
 /**
  * Turns picked subtitles ({lang, url, format?}) into Kino entries.
- * - Detected .ass / .ssa → format "ass" (prefer original URL when possible, otherwise inline text).
- * - Normal subtitles → format "srt".
- * A failed download falls back to the original URL with format "srt".
+ * Always tries to download with the stream headers and embed the text so every language
+ * is available (Miruro subtitle CDNs often require Referer/Origin).
+ * - ASS content → format "ass" + text
+ * - Everything else → format "srt" + text
+ * URL is only used as a last-resort fallback.
  */
 export async function materializeSubtitles(subs, headers, corrId) {
   if (!Array.isArray(subs) || subs.length === 0) return [];
   const inline = inlineSubtitlesSupported() && typeof kino !== "undefined" && typeof kino.fetch === "function";
   const jobs = subs.map(async (s) => {
-    const known = declaredFormat(s);
-
-    // Clear ASS/SSA by extension or declared format → use it directly as ASS.
-    if (known === "ass") {
-      return { lang: s.lang, url: s.url, format: "ass" };
-    }
-
-    // Clear SRT by extension → keep as URL with srt format.
-    if (known === "srt") {
-      return { lang: s.lang, url: s.url, format: "srt" };
-    }
-
-    // Clear VTT by extension → convert to SRT when possible, otherwise keep URL as srt.
-    if (known === "vtt") {
-      if (inline) {
-        try {
-          return await toInline(s, headers, corrId);
-        } catch (err) {
-          logger.warn("resolve", corrId, "subtitle_inline_failed", {
-            lang: s.lang,
-            code: String(err?.code || err?.message || "error").slice(0, 60),
-          });
-        }
-      }
-      return { lang: s.lang, url: s.url, format: "srt" };
-    }
-
-    // Unknown extension (common for Miruro: .jpeg, no extension, etc.) → download & sniff.
+    // Prefer inline download with correct headers for every track (all languages).
     if (inline) {
       try {
         return await toInline(s, headers, corrId);
@@ -589,8 +558,12 @@ export async function materializeSubtitles(subs, headers, corrId) {
       }
     }
 
-    // Last resort: original URL marked as SRT.
-    return { lang: s.lang, url: s.url, format: "srt" };
+    // Fallback: pass URL. Prefer declared ASS format when the extension says so.
+    const known = declaredFormat(s);
+    if (known === "ass") {
+      return { lang: s.lang, url: s.url, format: "ass" };
+    }
+    return { lang: s.lang, url: s.url, format: known === "srt" ? "srt" : "srt" };
   });
   return Promise.all(jobs);
 }
