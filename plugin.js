@@ -2171,7 +2171,7 @@ ${missing.join("\n")}`;
       settings.push(`line:${lp}%`, `position:${c.posPct ?? 50}%`, `align:${c.hAlign || "center"}`);
     } else {
       const multi = /\n/.test(c.text);
-      settings.push(multi ? "line:78%" : "line:90%", "position:50%", "align:center");
+      settings.push(multi ? "line:76%" : "line:83%", "position:50%", "align:center");
     }
     const timing = `${vttTime(c.start)} --> ${vttTime(c.end)} ${settings.join(" ")}`;
     out.push(timing, c.text, "");
@@ -2362,7 +2362,7 @@ function plainSrtToRaisedVtt(srt) {
     const bodyLines = lines.slice(tIdx + 1);
     const body = bodyLines.join("\n");
     if (!body) continue;
-    const line = bodyLines.length >= 2 ? "78%" : "90%";
+    const line = bodyLines.length >= 2 ? "76%" : "83%";
     out.push(`${left} --> ${right} line:${line} position:50% align:center`, body, "");
   }
   return out.length > 2 ? out.join("\n") : "";
@@ -2401,7 +2401,7 @@ function raisePlainVtt(vtt) {
     }
     const bodyLines = lines.slice(timeIdx + 1).filter((l) => l.trim());
     const multi = bodyLines.length >= 2;
-    const line = multi ? "78%" : "90%";
+    const line = multi ? "76%" : "83%";
     const timingCore = timeLine.replace(/\s+line:.*$/i, "").replace(/\s+position:.*$/i, "").replace(/\s+align:.*$/i, "").replace(/\s+line-align:.*$/i, "").trim();
     const m = /^(\d{1,2}:\d{2}:\d{2}\.\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}\.\d{1,3})/.exec(timeLine);
     const core = m ? m[1] : timingCore;
