@@ -1,8 +1,7 @@
-// Side-subtitle helpers for anime soft-subs.
-// - ASS/SSA is kept as format "ass" (native positioning for signs / top captions).
-// - Plain VTT is converted to SRT; positioned VTT is converted to ASS so placement is not lost.
-// - Plain SRT stays SRT; ASS-tagged SRT is promoted to ASS/VTT with placement.
-// Downloads use the stream headers so every language track is available.
+// Side-subtitle helpers: Miruro's soft-sub providers ship ASS/SSA files (sometimes behind an
+// image-looking extension such as .jpeg), which Kino's player does not read. From apiVersion 25 a
+// stream's subtitle may carry its own `text` in "vtt" or "srt", so the plugin downloads the file,
+// sniffs what it really is and converts ASS (or ASS-tagged SRT) to positioned WebVTT.
 
 import { logger } from "../core/logger.js";
 
@@ -156,60 +155,81 @@ function extractTagPlacement(raw) {
   return { an, pos };
 }
 
-function resolveCuePlacement(rawText, styleInfo, eventMarginV, resX, resY) {
+function resolveCuePlacement(rawText, styleInfo, eventMarginV, resX, resY, styleName) {
   const { an: tagAn, pos } = extractTagPlacement(rawText);
-  const an = tagAn !== null ? tagAn : styleInfo?.alignment ?? 2;
+  let an = tagAn !== null ? tagAn : styleInfo?.alignment ?? 2;
   const marginV = Number.isFinite(eventMarginV) && eventMarginV > 0 ? eventMarginV : styleInfo?.marginV ?? 0;
+
+  // Anime style-name hints (common in fansub ASS)
+  const sn = String(styleName || "").toLowerCase();
+  if (tagAn === null && !pos) {
+    if (/(^|[^a-z])(sign|signs|caption|captions|title|titles|top|nota|cartel|screen|op|ed|song|karaoke|credits?)([^a-z]|$)/i.test(sn)) {
+      an = 8; // top-center
+    } else if (/(^|[^a-z])(middle|centertext|note)([^a-z]|$)/i.test(sn)) {
+      an = 5;
+    }
+  }
 
   const col = ((an - 1) % 3) + 1; // 1=left, 2=center, 3=right
   let hAlign = col === 1 ? "start" : col === 3 ? "end" : "center";
   let posPct = col === 1 ? 10 : col === 3 ? 90 : 50;
   let band = "bottom";
-  let linePct = null;
+  // Prefer integer snap-to-lines for ExoPlayer / Android WebVTT (percentages are often ignored).
+  // line:0 = top row, higher = lower on screen; negative = from bottom.
+  let line = null;
   let customPos = false;
 
   if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-    const effX = pos.x > resX ? (pos.x > 1280 ? 1920 : pos.x > 640 ? 1280 : Math.ceil(pos.x)) : resX;
-    const effY = pos.y > resY ? (pos.y > 720 ? 1080 : pos.y > 480 ? 720 : Math.ceil(pos.y)) : resY;
-    const xRatio = pos.x / Math.max(1, effX);
-    const yRatio = pos.y / Math.max(1, effY);
+    const effX = pos.x > resX ? (pos.x > 1280 ? 1920 : pos.x > 640 ? 1280 : Math.ceil(pos.x)) : Math.max(resX, 1);
+    const effY = pos.y > resY ? (pos.y > 720 ? 1080 : pos.y > 480 ? 720 : Math.ceil(pos.y)) : Math.max(resY, 1);
+    const xRatio = pos.x / effX;
+    const yRatio = pos.y / effY;
 
-    posPct = clamp(Math.round(xRatio * 100), 8, 92);
+    posPct = clamp(Math.round(xRatio * 100), 5, 95);
     customPos = true;
 
-    if (yRatio <= 0.38) {
+    if (yRatio <= 0.35) {
       band = "top";
-      linePct = clamp(Math.round(yRatio * 100), 5, 35);
-    } else if (yRatio < 0.65) {
+      // Map y to rows 0..3 at the top
+      line = clamp(Math.round(yRatio * 10), 0, 3);
+    } else if (yRatio < 0.62) {
       band = "middle";
-      linePct = clamp(Math.round(yRatio * 100), 40, 62);
+      line = clamp(Math.round(yRatio * 12), 4, 8);
     } else {
       band = "bottom";
-      linePct = null;
-      // Only keep horizontal cue positioning when near bottom-center vs bottom-sides
+      // Keep near-bottom \pos as bottom unless clearly off-center horizontally
+      line = null;
       if (Math.abs(posPct - 50) <= 12 && hAlign === "center") {
         customPos = false;
       }
     }
   } else if (an >= 7 && an <= 9) {
     band = "top";
-    linePct = 6;
+    line = 0;
   } else if (an >= 4 && an <= 6) {
     band = "middle";
-    linePct = 50;
-  } else if (resY > 0 && marginV >= resY * 0.55) {
-    // High MarginV on a bottom-aligned style pushes text up to the top/middle of frame
+    line = 6;
+  } else if (resY > 0 && marginV >= resY * 0.50) {
     const yRatio = clamp(1 - marginV / resY, 0.05, 0.62);
     if (yRatio <= 0.38) {
       band = "top";
-      linePct = clamp(Math.round(yRatio * 100), 5, 35);
+      line = clamp(Math.round(yRatio * 10), 0, 3);
     } else {
       band = "middle";
-      linePct = clamp(Math.round(yRatio * 100), 40, 62);
+      line = clamp(Math.round(yRatio * 12), 4, 8);
     }
+  } else {
+    band = "bottom";
+    line = null; // player default = bottom
   }
 
-  return { band, linePct, hAlign, posPct, customPos };
+  // Force left/right top alignments to stay top even without \pos
+  if (an >= 7 && an <= 9) {
+    band = "top";
+    if (line === null) line = 0;
+  }
+
+  return { band, line, hAlign, posPct, customPos };
 }
 
 function finalizeCuesToVtt(rawCues) {
@@ -224,15 +244,20 @@ function finalizeCuesToVtt(rawCues) {
       a.n - b.n,
   );
 
-  // Pass 1: Collapse duplicate layers (e.g. border/shadow clones) and per-frame animated signs
-  // sharing the exact same text and vertical band within 60ms.
+  // Pass 1: Collapse duplicate layers (border/shadow clones, per-frame animated signs)
+  // only when same text + same band + same align within 60ms.
   const deduped = [];
   for (const cue of rawCues) {
     let merged = false;
     for (let i = deduped.length - 1; i >= 0; i--) {
       const prev = deduped[i];
       if (prev.end < cue.start - 60) break;
-      if (prev.band === cue.band && prev.text === cue.text && prev.hAlign === cue.hAlign) {
+      if (
+        prev.band === cue.band &&
+        prev.text === cue.text &&
+        prev.hAlign === cue.hAlign &&
+        prev.line === cue.line
+      ) {
         prev.end = Math.max(prev.end, cue.end);
         merged = true;
         break;
@@ -241,8 +266,8 @@ function finalizeCuesToVtt(rawCues) {
     if (!merged) deduped.push({ ...cue });
   }
 
-  // Pass 2: Merge simultaneous cues in the SAME vertical band + alignment + exact window
-  // (never merging top captions into bottom dialogue).
+  // Pass 2: Merge simultaneous cues ONLY in the same band + align + line + near-identical window.
+  // Never merge top signs into bottom dialogue.
   const grouped = [];
   for (const cue of deduped) {
     let combined = false;
@@ -252,7 +277,7 @@ function finalizeCuesToVtt(rawCues) {
       if (
         prev.band === cue.band &&
         prev.hAlign === cue.hAlign &&
-        prev.linePct === cue.linePct &&
+        prev.line === cue.line &&
         Math.abs(prev.start - cue.start) <= 40 &&
         Math.abs(prev.end - cue.end) <= 40
       ) {
@@ -270,31 +295,62 @@ function finalizeCuesToVtt(rawCues) {
     if (!combined) grouped.push({ ...cue });
   }
 
-  // Pass 3: Separate overlapping top captions vertically (line:6%, 14%, 22%, 30%) so two
-  // concurrent top signs stack cleanly at the top instead of colliding or falling down.
+  // Pass 3: Stack concurrent top signs on distinct rows (0,1,2,3) so they do not overlap.
+  const TOP_ROWS = [0, 1, 2, 3];
   const activeTop = [];
   for (const cue of grouped) {
     if (cue.band !== "top") continue;
     for (let i = activeTop.length - 1; i >= 0; i--) {
       if (activeTop[i].end <= cue.start) activeTop.splice(i, 1);
     }
-    const desired = cue.linePct ?? 6;
-    const taken = new Set(activeTop.map((t) => t.linePct));
+    const desired = cue.line ?? 0;
+    const taken = new Set(activeTop.map((t) => t.line));
     if (taken.has(desired)) {
-      const freeSlot = TOP_ROW_SLOTS.find((slot) => !taken.has(slot));
-      if (freeSlot !== undefined) cue.linePct = freeSlot;
+      const free = TOP_ROWS.find((row) => !taken.has(row));
+      if (free !== undefined) cue.line = free;
+    } else {
+      cue.line = desired;
     }
-    activeTop.push({ end: cue.end, linePct: cue.linePct ?? 6 });
+    activeTop.push({ end: cue.end, line: cue.line ?? 0 });
   }
 
-  const out = ["WEBVTT", ""];
+  // Pass 4: Stack concurrent middle-band cues
+  const MID_ROWS = [5, 6, 7, 8];
+  const activeMid = [];
+  for (const cue of grouped) {
+    if (cue.band !== "middle") continue;
+    for (let i = activeMid.length - 1; i >= 0; i--) {
+      if (activeMid[i].end <= cue.start) activeMid.splice(i, 1);
+    }
+    const desired = cue.line ?? 6;
+    const taken = new Set(activeMid.map((t) => t.line));
+    if (taken.has(desired)) {
+      const free = MID_ROWS.find((row) => !taken.has(row));
+      if (free !== undefined) cue.line = free;
+    } else {
+      cue.line = desired;
+    }
+    activeMid.push({ end: cue.end, line: cue.line ?? 6 });
+  }
+
+  const out = ["WEBVTT", "Kind: captions", ""];
   for (const c of grouped) {
     const settings = [];
-    if (c.linePct !== null && c.linePct !== undefined) {
-      settings.push(`line:${c.linePct}%`);
-    }
-    if (c.customPos || c.linePct !== null || c.hAlign !== "center") {
-      settings.push(`position:${c.posPct}%`, `align:${c.hAlign}`);
+    // Integer line values: widely respected by ExoPlayer (percent line: often ignored → everything at bottom).
+    if (c.band === "top") {
+      settings.push(`line:${c.line ?? 0}`);
+      settings.push(`position:${c.posPct ?? 50}%`);
+      settings.push(`align:${c.hAlign || "center"}`);
+    } else if (c.band === "middle") {
+      settings.push(`line:${c.line ?? 6}`);
+      settings.push(`position:${c.posPct ?? 50}%`);
+      settings.push(`align:${c.hAlign || "center"}`);
+    } else {
+      // bottom dialogue: only emit horizontal placement when off-center
+      if (c.customPos || (c.hAlign && c.hAlign !== "center")) {
+        settings.push(`position:${c.posPct ?? 50}%`);
+        settings.push(`align:${c.hAlign || "center"}`);
+      }
     }
     const timing = `${vttTime(c.start)} --> ${vttTime(c.end)}${settings.length ? ` ${settings.join(" ")}` : ""}`;
     out.push(timing, c.text, "");
@@ -396,7 +452,7 @@ export function assToVtt(ass) {
     const styleInfo = styles.get(styleKey) || styles.get(styleKey.replace(/^\*/, "")) || null;
     const eventMarginV = Number(get("marginv")) || 0;
     const layer = Number(get("layer")) || 0;
-    const placement = resolveCuePlacement(rawText, styleInfo, eventMarginV, playResX, playResY);
+    const placement = resolveCuePlacement(rawText, styleInfo, eventMarginV, playResX, playResY, styleKey);
 
     cues.push({
       start,
@@ -464,137 +520,9 @@ export function inlineSubtitlesSupported() {
 function declaredFormat(sub) {
   const f = String(sub?.format || "").toLowerCase();
   const ext = String(sub?.url || "").split("?")[0].split("#")[0].toLowerCase();
-  if (f === "ass" || f === "ssa" || ext.endsWith(".ass") || ext.endsWith(".ssa")) return "ass";
-  if ((f === "srt" || f === "") && ext.endsWith(".srt")) return "srt";
   if ((f === "vtt" || f === "") && ext.endsWith(".vtt")) return "vtt";
+  if ((f === "srt" || f === "") && ext.endsWith(".srt")) return "srt";
   return null;
-}
-
-function vttHasPositioning(vtt) {
-  return /\d{2}:\d{2}:\d{2}\.\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}\.\d{3}[^\n]*(line:|position:|align:)/i.test(
-    String(vtt || "")
-  );
-}
-
-/**
- * Convert plain WebVTT (no placement) to SRT.
- */
-function vttToSrt(vtt) {
-  const body = String(vtt || "")
-    .replace(/^\uFEFF/, "")
-    .replace(/^\s*WEBVTT[^\n]*\n?/i, "")
-    .trim();
-  const blocks = body.split(/\n\s*\n/);
-  const out = [];
-  let idx = 1;
-  for (const block of blocks) {
-    const lines = block
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length < 2) continue;
-    let timeLine = null;
-    let textStart = 0;
-    for (let i = 0; i < lines.length; i++) {
-      if (/\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}/.test(lines[i])) {
-        timeLine = lines[i];
-        textStart = i + 1;
-        break;
-      }
-    }
-    if (!timeLine || textStart >= lines.length) continue;
-    const timing = timeLine
-      .replace(/\s+.*$/, "")
-      .replace(/\./g, ",");
-    const text = lines.slice(textStart).join("\n");
-    if (!text) continue;
-    out.push(String(idx++), timing, text, "");
-  }
-  return out.join("\n").trim() + (out.length ? "\n" : "");
-}
-
-/**
- * Convert WebVTT (optionally with line/position/align) to a minimal ASS so anime
- * top/side captions keep their placement. SRT cannot express those positions.
- */
-function vttToAss(vtt) {
-  const body = String(vtt || "")
-    .replace(/^\uFEFF/, "")
-    .replace(/^\s*WEBVTT[^\n]*\n?/i, "")
-    .trim();
-  const blocks = body.split(/\n\s*\n/);
-  const dialogues = [];
-
-  for (const block of blocks) {
-    const lines = block
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length < 2) continue;
-    let timeLine = null;
-    let textStart = 0;
-    for (let i = 0; i < lines.length; i++) {
-      if (/\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}/.test(lines[i])) {
-        timeLine = lines[i];
-        textStart = i + 1;
-        break;
-      }
-    }
-    if (!timeLine || textStart >= lines.length) continue;
-
-    const m = /(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[.,](\d{1,3})/.exec(timeLine);
-    if (!m) continue;
-    const toAssTime = (h, mi, s, ms) => {
-      const cs = Math.round(Number(String(ms).padEnd(3, "0").slice(0, 3)) / 10);
-      return `${Number(h)}:${mi}:${s}.${String(cs).padStart(2, "0")}`;
-    };
-    const start = toAssTime(m[1], m[2], m[3], m[4]);
-    const end = toAssTime(m[5], m[6], m[7], m[8]);
-
-    // Map VTT placement → ASS \an alignment (numpad).
-    let an = 2; // bottom-center default
-    const settings = timeLine.replace(/^.*?-->\s*\S+\s*/, "");
-    const lineM = /line:\s*([-\d.]+)%?/i.exec(settings);
-    const alignM = /align:\s*(start|left|center|middle|end|right)/i.exec(settings);
-    const posM = /position:\s*([-\d.]+)%?/i.exec(settings);
-    const linePct = lineM ? Number(lineM[1]) : null;
-    const align = alignM ? alignM[1].toLowerCase() : "center";
-    const isTop = linePct !== null && linePct < 40;
-    const isMiddle = linePct !== null && linePct >= 40 && linePct <= 60;
-    const col = align === "start" || align === "left" ? 1 : align === "end" || align === "right" ? 3 : 2;
-    if (isTop) an = col === 1 ? 7 : col === 3 ? 9 : 8;
-    else if (isMiddle) an = col === 1 ? 4 : col === 3 ? 6 : 5;
-    else an = col === 1 ? 1 : col === 3 ? 3 : 2;
-
-    let bodyText = lines
-      .slice(textStart)
-      .join("\\N")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">");
-    // Strip residual VTT tags
-    bodyText = bodyText.replace(/<\/?[^>]+>/g, "");
-    if (!bodyText) continue;
-    dialogues.push(`Dialogue: 0,${start},${end},Default,,0,0,0,,{\\an${an}}${bodyText}`);
-  }
-
-  if (!dialogues.length) return "";
-  return [
-    "[Script Info]",
-    "ScriptType: v4.00+",
-    "PlayResX: 1920",
-    "PlayResY: 1080",
-    "WrapStyle: 0",
-    "",
-    "[V4+ Styles]",
-    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,40,40,40,1",
-    "",
-    "[Events]",
-    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ...dialogues,
-    "",
-  ].join("\n");
 }
 
 async function toInline(sub, headers, corrId) {
@@ -603,77 +531,44 @@ async function toInline(sub, headers, corrId) {
   const raw = typeof resp.text === "function" ? resp.text() : String(resp.text || "");
   const kind = sniffSubtitle(raw);
   let text = "";
-  let format = "srt";
-
+  let format = "vtt";
   if (kind === "ass") {
-    // Native ASS — best placement for anime (signs, top captions, karaoke).
-    text = raw.replace(/^\uFEFF/, "");
-    format = "ass";
+    text = assToVtt(raw);
   } else if (kind === "vtt") {
-    const clean = raw.replace(/^\uFEFF/, "");
-    if (vttHasPositioning(clean)) {
-      // Keep placement: SRT cannot; convert positioned VTT → ASS.
-      text = vttToAss(clean);
-      format = "ass";
-      if (!text) {
-        text = clean;
-        format = "vtt";
-      }
-    } else {
-      // Plain VTT → SRT as requested.
-      text = vttToSrt(clean);
-      format = "srt";
-    }
+    text = raw.replace(/^\uFEFF/, "");
   } else if (kind === "srt") {
     const clean = raw.replace(/^\uFEFF/, "");
     if (/\{\\?(?:an[1-9]|a\d+|pos\(|move\()/i.test(clean)) {
-      // ASS tags inside SRT: promote to positioned VTT then ASS.
-      const asVtt = convertTaggedSrtToVtt(clean);
-      text = vttToAss(asVtt) || asVtt;
-      format = text.startsWith("[Script Info]") ? "ass" : "vtt";
+      text = convertTaggedSrtToVtt(clean);
+      format = "vtt";
     } else {
       text = clean;
       format = "srt";
     }
-  } else {
-    text = raw.replace(/^\uFEFF/, "");
-    format = "srt";
   }
-
   if (!text || utf8Length(text) > MAX_TEXT_BYTES) throw new Error(`unusable ${kind || "unknown"}`);
   logger.info("resolve", corrId, "subtitle_inline", { lang: sub.lang, kind, format, bytes: text.length });
   return { lang: sub.lang, format, text };
 }
 
 /**
- * Materialize subtitle tracks for Kino:
- * - ASS/SSA → format "ass" (keeps anime positioning)
- * - Plain VTT → SRT
- * - Positioned VTT / ASS-tagged SRT → ASS (positions preserved)
- * - Plain SRT → SRT
- * Always downloads with stream headers so every language is available.
+ * Turns picked subtitles ({lang, url, format?}) into Kino entries. Plain .vtt/.srt stay as urls; anything else
+ * (ASS, odd extensions) is downloaded and converted when this Kino reads inline text. A failed download keeps the url.
  */
 export async function materializeSubtitles(subs, headers, corrId) {
   if (!Array.isArray(subs) || subs.length === 0) return [];
   const inline = inlineSubtitlesSupported() && typeof kino !== "undefined" && typeof kino.fetch === "function";
   const jobs = subs.map(async (s) => {
+    const known = declaredFormat(s);
+    if (known) return { lang: s.lang, url: s.url, format: known };
     if (inline) {
       try {
         return await toInline(s, headers, corrId);
       } catch (err) {
-        logger.warn("resolve", corrId, "subtitle_inline_failed", {
-          lang: s.lang,
-          code: String(err?.code || err?.message || "error").slice(0, 60),
-        });
+        logger.warn("resolve", corrId, "subtitle_inline_failed", { lang: s.lang, code: String(err?.code || err?.message || "error").slice(0, 60) });
       }
     }
-
-    // URL fallback
-    const known = declaredFormat(s);
-    if (known === "ass") return { lang: s.lang, url: s.url, format: "ass" };
-    if (known === "srt") return { lang: s.lang, url: s.url, format: "srt" };
-    if (known === "vtt") return { lang: s.lang, url: s.url, format: "vtt" };
-    return { lang: s.lang, url: s.url, format: "srt" };
+    return { lang: s.lang, url: s.url, format: "vtt" };
   });
   return Promise.all(jobs);
 }
