@@ -495,7 +495,60 @@ function isAssUrl(url) {
   return ext.endsWith(".ass") || ext.endsWith(".ssa");
 }
 
-/** Plain SRT → VTT with line:94% line-align:end so normal dialogue is not at the absolute bottom. */
+/** Force dialogue line placement on every VTT cue that is not clearly a top/middle sign. */
+function applyDialogueLines(vtt) {
+  const raw = String(vtt || "").replace(/^\uFEFF/, "");
+  if (!raw.trim()) return raw;
+  const chunks = raw.split(/\n\s*\n/);
+  const out = [];
+  for (const chunk of chunks) {
+    if (!chunk.trim() || /^\s*WEBVTT/i.test(chunk)) {
+      out.push(chunk);
+      continue;
+    }
+    const lines = chunk.split(/\r?\n/);
+    let timeIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}/.test(lines[i])) {
+        timeIdx = i;
+        break;
+      }
+    }
+    if (timeIdx < 0) {
+      out.push(chunk);
+      continue;
+    }
+    const timeLine = lines[timeIdx];
+    const bodyLines = lines.slice(timeIdx + 1).map((l) => l.trim()).filter((l) => l && !/^NOTE\b/.test(l));
+    const multi = bodyLines.length >= 2;
+    // Keep top/middle signs only when line is clearly upper half
+    const existing = /line:\s*([0-9]+(?:\.[0-9]+)?)(%)?/i.exec(timeLine);
+    if (existing) {
+      const val = Number(existing[1]);
+      const isPct = Boolean(existing[2]);
+      if (isPct && val <= 70) {
+        out.push(chunk); // sign / raised caption — leave alone
+        continue;
+      }
+      if (!isPct && val >= 0 && val <= 8) {
+        out.push(chunk);
+        continue;
+      }
+    }
+    const m = /^(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})/.exec(timeLine);
+    if (!m) {
+      out.push(chunk);
+      continue;
+    }
+    const line = multi ? "76%" : "83%";
+    lines[timeIdx] = `${m[1].replace(/,/g, ".")} line:${line} position:50% align:center`;
+    out.push(lines.join("\n"));
+  }
+  let result = out.join("\n\n");
+  if (!/^\s*WEBVTT/i.test(result)) result = "WEBVTT\n\n" + result;
+  return result;
+}
+
 function plainSrtToRaisedVtt(srt) {
   const blocks = String(srt || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split(/\n{2,}/);
   const out = ["WEBVTT", ""];
@@ -518,60 +571,15 @@ function plainSrtToRaisedVtt(srt) {
     const bodyLines = lines.slice(tIdx + 1);
     const body = bodyLines.join("\n");
     if (!body) continue;
-    // 2+ text lines → higher line% so the block is not glued to the screen edge
     const line = bodyLines.length >= 2 ? "76%" : "83%";
     out.push(`${left} --> ${right} line:${line} position:50% align:center`, body, "");
   }
   return out.length > 2 ? out.join("\n") : "";
 }
 
-
 function raisePlainVtt(vtt) {
-  const raw = String(vtt || "").replace(/^\uFEFF/, "");
-  if (!/^\s*WEBVTT/i.test(raw)) return raw;
-  const parts = raw.split(/\n\s*\n/);
-  const out = [];
-  for (const part of parts) {
-    if (/^\s*WEBVTT/i.test(part) || !part.trim()) {
-      out.push(part);
-      continue;
-    }
-    const lines = part.split("\n");
-    let timeIdx = -1;
-    for (let i = 0; i < lines.length; i++) {
-      if (/\d{1,2}:\d{2}:\d{2}\.\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}\.\d{1,3}/.test(lines[i])) {
-        timeIdx = i;
-        break;
-      }
-    }
-    if (timeIdx < 0) {
-      out.push(part);
-      continue;
-    }
-    const timeLine = lines[timeIdx];
-    const restSettings = timeLine.replace(/^.*-->\s*\S+/, "");
-    // Preserve top/middle signs
-    if (/line:\s*(?:[0-7]?\d)(?:\.\d+)?%/i.test(restSettings) && !/line:\s*(?:8\d|9\d|100)%/i.test(restSettings)) {
-      out.push(part);
-      continue;
-    }
-    if (/line:\s*[0-5]\b/i.test(restSettings)) {
-      out.push(part);
-      continue;
-    }
-    const bodyLines = lines.slice(timeIdx + 1).filter((l) => l.trim());
-    const multi = bodyLines.length >= 2;
-    const line = multi ? "76%" : "83%";
-    const timingCore = timeLine.replace(/\s+line:.*$/i, "").replace(/\s+position:.*$/i, "").replace(/\s+align:.*$/i, "").replace(/\s+line-align:.*$/i, "").trim();
-    // strip residual settings from first match of -->
-    const m = /^(\d{1,2}:\d{2}:\d{2}\.\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}\.\d{1,3})/.exec(timeLine);
-    const core = m ? m[1] : timingCore;
-    lines[timeIdx] = `${core} line:${line} position:50% align:center`;
-    out.push(lines.join("\n"));
-  }
-  return out.join("\n\n");
+  return applyDialogueLines(vtt);
 }
-
 
 async function toInline(sub, headers, corrId) {
   const resp = await kino.fetch(sub.url, { method: "GET", headers, timeoutMs: FETCH_TIMEOUT_MS });
@@ -586,52 +594,61 @@ async function toInline(sub, headers, corrId) {
       logger.info("resolve", corrId, "subtitle_ass_url", { lang: sub.lang });
       return { lang: sub.lang, url: sub.url, format: "ass" };
     }
-    text = assToVtt(raw);
+    text = applyDialogueLines(assToVtt(raw));
     format = "vtt";
   } else if (kind === "vtt") {
-    text = raisePlainVtt(raw);
+    text = applyDialogueLines(raw);
     format = "vtt";
   } else if (kind === "srt") {
     const clean = raw.replace(/^\uFEFF/, "");
     if (/\{\\?(?:an[1-9]|a\d+|pos\(|move\()/i.test(clean)) {
-      text = convertTaggedSrtToVtt(clean);
+      text = applyDialogueLines(convertTaggedSrtToVtt(clean));
       format = "vtt";
     } else {
       text = plainSrtToRaisedVtt(clean);
       format = "vtt";
     }
+  } else {
+    // Unknown body: try SRT parser then VTT raise
+    text = plainSrtToRaisedVtt(raw) || applyDialogueLines(raw);
+    format = "vtt";
   }
+
   if (!text || utf8Length(text) > MAX_TEXT_BYTES) throw new Error(`unusable ${kind || "unknown"}`);
   logger.info("resolve", corrId, "subtitle_inline", { lang: sub.lang, kind, format, bytes: text.length });
   return { lang: sub.lang, format, text };
 }
 
+/**
+ * Every language is downloaded and normalized to VTT with the same dialogue line rules.
+ * Real .ass/.ssa URLs stay native ASS (best carteles).
+ */
 export async function materializeSubtitles(subs, headers, corrId) {
   if (!Array.isArray(subs) || subs.length === 0) return [];
   const canFetch = typeof kino !== "undefined" && typeof kino.fetch === "function";
-  const inlineOk = inlineSubtitlesSupported() && canFetch;
 
   const jobs = subs.map(async (s) => {
+    // Native ASS file URL only
     if (isAssUrl(s.url)) {
       return { lang: s.lang, url: s.url, format: "ass" };
     }
 
-    const known = declaredFormat(s);
-    if ((known === "vtt" || known === "srt" || known === "ass" || !known) && (inlineOk || canFetch)) {
+    if (canFetch) {
       try {
         return await toInline(s, headers, corrId);
       } catch (err) {
         logger.warn("resolve", corrId, "subtitle_inline_failed", {
           lang: s.lang,
-          code: String(err?.code || err?.message || "error").slice(0, 60),
+          code: String(err?.code || err?.message || "error").slice(0, 80),
         });
       }
     }
 
+    const known = declaredFormat(s);
     if (known === "vtt" || known === "srt") {
+      // Last resort: URL without raise (player default). Prefer inline above.
       return { lang: s.lang, url: s.url, format: known };
     }
-    if (isAssUrl(s.url)) return { lang: s.lang, url: s.url, format: "ass" };
     return { lang: s.lang, url: s.url, format: "vtt" };
   });
   return Promise.all(jobs);
